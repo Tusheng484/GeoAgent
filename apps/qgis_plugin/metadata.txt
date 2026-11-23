@@ -1,0 +1,10 @@
+[general]
+name=GeoPilot
+description=Bind saved QGIS layers for local suitability workflows
+version=1.2.0
+qgisMinimumVersion=3.44
+author=GeoPilot
+email=
+about=Review and export explicit suitability roles from a saved local QGIS project, run structured revisions, and compare verified candidate layers.
+category=Vector
+experimental=False

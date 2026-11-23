@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>GeoPilot · 空间选址工作台</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <a class="brand" href="/" aria-label="GeoPilot 首页">
+      <svg class="brand-mark" width="38" height="38" viewBox="0 0 38 38" fill="none" aria-hidden="true">
+        <rect width="38" height="38" rx="10" fill="#123F38"/>
+        <path d="m10 15 10-5 8 4-10 5-8-4Zm0 5 8 4 10-5m-18 6 8 4 10-5" stroke="#C8EAD9" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <span>GeoPilot<small>地理空间智能体</small></span>
+    </a>
+    <div class="masthead-state">
+      <span class="offline-label" id="service-mode">本地运行</span>
+      <span class="connection" id="connection"><i></i><span id="connection-text" role="status">连接中</span></span>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="intro">
+      <div>
+        <p class="eyebrow">GEOPILOT WORKSPACE</p>
+        <h1>空间选址工作台</h1>
+        <p class="intro-text">描述选址条件、核对图层与方案，再交由本机 QGIS 计算。每次修订都能和上版对比。</p>
+      </div>
+      <ol class="workflow" aria-label="工作流程">
+        <li class="current" id="step-project"><span>01</span> 准备工程</li>
+        <li id="step-plan"><span>02</span> 对话与核对</li>
+        <li id="step-result"><span>03</span> 查看结果</li>
+      </ol>
+    </div>
+
+    <ol class="quick-start" aria-label="快速开始">
+      <li><span class="guide-index">01</span><div><strong>选模型，载入工程</strong><p>默认离线规则。有 QGIS 就能打开示例，或填写自己的工程路径。</p></div></li>
+      <li><span class="guide-index">02</span><div><strong>描述条件，确认方案</strong><p>试试坡度、距主要道路和排除已建区，按提示核对图层及单位。</p></div></li>
+      <li><span class="guide-index">03</span><div><strong>看结果，再做修订</strong><p>在已验证结果上追加河流限制，对比面积和候选范围。</p></div></li>
+    </ol>
+
+    <div class="workspace">
+      <aside class="context card" aria-labelledby="context-title">
+        <div class="section-label">工程上下文</div>
+        <h2 id="context-title">模型与数据源</h2>
+        <section class="model-section" aria-label="模型设置">
+          <label for="model-mode">指令解析方式</label>
+          <select id="model-mode" aria-describedby="model-status">
+            <option value="rules">离线规则（推荐首次使用）</option>
+            <option value="saved" id="saved-option" hidden disabled>已保存的 API 模型</option>
+            <option value="api">自定义 API 模型</option>
+            <option value="startup" id="startup-option" hidden disabled>启动时配置的模型</option>
+          </select>
+          <p class="caption model-status" id="model-status" role="status">无需密钥或联网；支持下方示例中的选址与修订指令。</p>
+          <form id="model-form" autocomplete="off" hidden>
+            <label for="model-endpoint">API 地址</label>
+            <input type="url" id="model-endpoint" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="https://api.openai.com/v1" maxlength="2048" required aria-describedby="endpoint-help">
+            <p class="caption field-help" id="endpoint-help">兼容 Chat Completions；远程需 HTTPS，本机回环可用 HTTP。</p>
+            <label for="model-name">模型名称</label>
+            <input id="model-name" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="从模型提供方复制准确名称" maxlength="300" required>
+            <label for="model-key">API 密钥</label>
+            <input type="password" id="model-key" autocomplete="new-password" spellcheck="false" autocapitalize="none" maxlength="4096" placeholder="无需鉴权的本机模型可留空" aria-describedby="key-help">
+            <p class="caption field-help" id="key-help">测试会把密钥和一条探测请求发往你填写的地址，可能产生少量用量。使用 API 时，选址指令会发送给模型处理。</p>
+            <button type="submit" class="button button-primary wide" id="test-model">向该地址发送测试</button>
+            <div id="remember-controls" hidden>
+              <button type="button" class="button button-secondary wide" id="remember-model">记住此配置</button>
+              <p class="caption field-help" id="remember-help">密钥会由 Windows 为当前用户加密保存，重启后可继续使用。</p>
+            </div>
+            <button type="button" class="button button-secondary wide" id="reset-model">清空本次填写</button>
+          </form>
+          <div class="saved-panel" id="saved-model" hidden>
+            <dl>
+              <dt>已保存的 API 地址</dt>
+              <dd id="saved-model-endpoint"></dd>
+              <dt>模型名称</dt>
+              <dd id="saved-model-name"></dd>
+            </dl>
+            <button type="button" class="button button-secondary wide" id="forget-model" aria-expanded="false" aria-controls="forget-panel">忘记已保存的配置</button>
+            <div class="forget-panel" id="forget-panel" hidden>
+              <p><strong>忘记此配置？</strong> 这会移除保存的密钥，使用它的会话需重新加载工程。</p>
+              <button type="button" class="button" id="confirm-forget-model">确认忘记</button>
+              <button type="button" class="button button-secondary" id="cancel-forget-model">取消</button>
+            </div>
+          </div>
+        </section>
+        <div class="setup-divider"></div>
+        <form id="project-form">
+          <label for="qgis-root">QGIS 安装目录</label>
+          <input id="qgis-root" autocomplete="off" spellcheck="false" placeholder="D:\software\QGIS">
+          <label for="project-path">QGIS 工程文件</label>
+          <input id="project-path" autocomplete="off" spellcheck="false" placeholder="本机 .qgz 或 .qgs 文件的绝对路径">
+          <button type="button" class="button button-primary wide" id="load-demo">打开内置示例</button>
+          <button type="submit" class="button button-secondary wide" id="load-project">加载我的工程</button>
+          <p class="caption" id="project-status" role="status">已安装 QGIS？可以先打开内置示例，无需准备数据。</p>
+        </form>
+        <div class="layers-section">
+          <div class="section-label layers-heading">工程图层 <span id="layer-count">0</span></div>
+          <ul id="layer-list" class="layer-list" aria-label="图层"><li class="caption">加载工程后查看图层及绑定。</li></ul>
+          <details id="bindings" hidden>
+            <summary>核对图层与计算参数</summary>
+            <form id="binding-form">
+              <div id="binding-fields"></div>
+              <button type="submit" class="button button-secondary wide">提交补充信息</button>
+            </form>
+          </details>
+        </div>
+      </aside>
+
+      <section class="chat card" aria-labelledby="chat-title">
+        <header class="panel-head">
+          <div>
+            <div class="section-label">对话与执行</div>
+            <h2 id="chat-title">选址助手</h2>
+          </div>
+          <span class="panel-tag" id="chat-state">等待工程</span>
+        </header>
+        <div class="transcript" id="transcript" role="log" aria-label="选址对话" aria-live="polite" aria-relevant="additions text">
+          <article class="message assistant">
+            <div class="message-label"><span class="chat-avatar" aria-hidden="true">G</span> GeoPilot</div>
+            <div class="message-body">加载工程后，把你的选址目标和限制告诉我。我会先整理成可核对的分析方案，确认后再执行。</div>
+          </article>
+        </div>
+        <div class="composer">
+          <div class="suggestions" aria-label="选址指令示例">
+            <button class="suggestion" type="button" data-prompt="筛选坡度小于15°、距主要道路500米以内、排除已建区的候选地块">试试初次选址</button>
+            <button class="suggestion" type="button" data-prompt="进一步排除距离河流100米以内的区域">追加河流限制</button>
+            <button class="suggestion" type="button" data-prompt="把主要道路距离改为800米">调整道路距离</button>
+          </div>
+          <form id="message-form" class="composer-form">
+            <label for="message-text" class="sr-only">输入选址指令或回答澄清问题</label>
+            <textarea id="message-text" rows="2" maxlength="500" placeholder="输入选址条件，或回答助手的澄清问题…" required></textarea>
+            <button class="button button-primary" id="send-message" type="submit">发送</button>
+          </form>
+          <div class="caption composer-note" id="composer-note">需要先加载工程。</div>
+        </div>
+      </section>
+
+      <section class="result card" aria-labelledby="result-title">
+        <header class="panel-head">
+          <div>
+            <div class="section-label">地图与结果</div>
+            <h2 id="result-title">候选空间</h2>
+          </div>
+          <span class="panel-tag" id="result-state">暂无成果</span>
+        </header>
+        <div class="map-filter" id="map-filter" hidden>
+          <label for="map-mode">对照视图</label>
+          <select id="map-mode" aria-label="地图对照视图">
+            <option value="current">只看本版</option>
+            <option value="overlay">叠加上版与本版</option>
+            <option value="previous">只看上版</option>
+          </select>
+        </div>
+        <div class="map" id="map">
+          <div class="map-empty" id="map-empty">
+            <svg viewBox="0 0 54 54" width="54" height="54" fill="none" aria-hidden="true">
+              <path d="M5 16 19 10l16 6 14-6v28l-14 6-16-6-14 6V16Zm14-6v28m16-22v28" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="m12 24 8-4 8 5 8-3 6 1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-dasharray="2 4"/>
+            </svg>
+            <strong id="map-empty-title">等待分析成果</strong>
+            <span id="map-empty-body">执行选址后，在此查看候选区预览</span>
+          </div>
+          <svg id="result-map" viewBox="0 0 640 400" role="img" aria-label="无底图的候选区几何预览" hidden>
+            <g id="map-shapes"></g>
+          </svg>
+          <div class="map-tools" id="map-tools" hidden>
+            <button type="button" id="zoom-in" aria-label="放大地图">+</button>
+            <button type="button" id="zoom-out" aria-label="缩小地图">−</button>
+            <button type="button" id="fit-map" aria-label="地图缩放至全图">⤢</button>
+          </div>
+          <span class="map-chip" id="map-chip" hidden><span id="map-key-current"><i></i> <span id="map-current-label">本版</span></span><span id="map-key-previous" hidden><i></i> <span id="map-previous-label">上版</span></span><span class="map-key-note">无底图</span></span>
+        </div>
+        <div class="result-content">
+          <div class="metrics" aria-label="选址统计">
+            <div class="metric"><span>候选面积</span><strong id="metric-area">—</strong></div>
+            <div class="metric"><span>候选要素</span><strong id="metric-count">—</strong></div>
+          </div>
+          <section class="compare-panel" id="compare-panel" aria-label="版本面积对比" hidden>
+            <div class="compare-row"><span id="prior-label">上版</span><strong id="prior-area">—</strong></div>
+            <div class="compare-row"><span id="current-label">本版</span><strong id="current-area">—</strong></div>
+            <p class="caption" id="comparison"></p>
+          </section>
+          <p class="caption" id="result-note">如需查看完整空间属性，请在 QGIS 中打开成果文件。</p>
+          <div class="file-actions" id="file-actions" hidden>
+            <button type="button" class="button button-secondary" id="copy-path" hidden>复制成果路径</button>
+          </div>
+          <output id="candidate-path" hidden></output>
+        </div>
+      </section>
+    </div>
+    <footer>GeoPilot <span>·</span> 本机空间分析 <span>·</span> 方案确认后执行</footer>
+  </main>
+</body>
+</html>

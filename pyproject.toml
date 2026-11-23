@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "geopilot"
+version = "1.2.0"
+description = "A workflow runtime for a QGIS spatial analysis agent"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+desktop = ["mcp==1.26.0"]
+
+[project.scripts]
+geopilot = "geopilot.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+geopilot = ["web_assets/*.html", "web_assets/*.css", "web_assets/*.js"]
