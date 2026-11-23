@@ -13,6 +13,7 @@ GeoPilot 在本机把结构化空间分析任务交给 QGIS/GDAL，保存可复�
 
 - 本地交付包见 `dist/1.2.0/`，包括浏览器便携 ZIP、Python wheel、QGIS 插件 ZIP 和 SHA-256 清单。
 - [浏览器验收清单](docs/browser-agent-acceptance.md)
+- [北卡罗来纳开放数据验收](docs/open-data-validation.md)
 - [QGIS 侧栏与选址教程](docs/qgis-sidebar.md) · [选址示例生成](examples/suitability/README.md)
 - [遥感 NDVI：输入、离线示例与结果解释](docs/remote-sensing.md)
 

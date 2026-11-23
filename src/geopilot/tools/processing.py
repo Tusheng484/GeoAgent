@@ -1,11 +1,14 @@
-"""Run only registered QGIS native algorithms and read-only GDAL inspection."""
+"""Run registered QGIS algorithms and GDAL operations."""
 
 from contextlib import closing
 from dataclasses import dataclass
+from functools import cached_property
 import json
 import math
 import os
 from pathlib import Path
+import re
+import shutil
 import sqlite3
 import subprocess
 from typing import Mapping
@@ -38,7 +41,7 @@ class ProcessingBackend:
             if name.upper().startswith("GEOPILOT_MODEL_"):
                 self.env.pop(name)
         self.qgis_root = qgis_root.resolve() if qgis_root else None
-        self.executables = {app: app for app in ("qgis_process", "ogrinfo", "gdalsrsinfo", "gdalinfo", "gdal_translate")}
+        self.executables = {app: app for app in ("qgis_process", "ogrinfo", "gdalsrsinfo", "gdalinfo", "gdal_translate", "gdal")}
         if self.qgis_root is not None:
             root = self.qgis_root
             qgis = root / "apps" / "qgis-ltr"
@@ -83,6 +86,23 @@ class ProcessingBackend:
         qgis = self._app("qgis_process", ["--version"])
         gdal = self._app("ogrinfo", ["--version"])
         return {"qgis_processing": qgis.stdout.strip(), "gdal": gdal.stdout.strip()}
+
+    @cached_property
+    def _can_polygonize_regions(self) -> bool:
+        if shutil.which(self.executables["gdal"], path=self.env.get("PATH")) is None:
+            return False
+        try:
+            version = self._app("gdal", ["--version"]).stdout
+        except ProcessingError:
+            return False
+        match = re.match(r"GDAL (\d+)\.(\d+)", version)
+        return match is not None and (int(match[1]), int(match[2])) >= (3, 11)
+
+    def algorithms_for(self, operation: str) -> tuple[str, ...]:
+        algorithms = OPERATIONS[operation].algorithms
+        if operation == "slope_mask_to_polygons":
+            return algorithms[:3] + algorithms[5:] if self._can_polygonize_regions else algorithms[:5]
+        return algorithms
 
     def _crs(self, value: str, directory: Path) -> dict:
         return self._json(self._app("gdalsrsinfo", ["-o", "projjson", value], directory=directory).stdout,
@@ -224,7 +244,7 @@ class ProcessingBackend:
         # Registry preflight has already checked the exact ports, geometry types, and parameter domains.
         params = dict(node.parameters)
         args = {name.upper(): str(path) for name, path in sources.items()}
-        algorithms = OPERATIONS[node.operation].algorithms
+        algorithms = self.algorithms_for(node.operation)
         match node.operation:
             case "reproject":
                 self._processing(algorithms[0], output, **args, TARGET_CRS=params["target_crs"])
@@ -247,7 +267,6 @@ class ProcessingBackend:
                 slope_mask = output.with_name(output.stem + "_limit.tif")
                 dem_valid = output.with_name(output.stem + "_valid.tif")
                 mask = output.with_name(output.stem + "_mask.tif")
-                pixels = output.with_name(output.stem + "_cells.gpkg")
                 classify = dict(RASTER_BAND=1, DATA_TYPE=0, NO_DATA=255,
                                 NODATA_FOR_MISSING=True, RANGE_BOUNDARIES=1)
                 self._processing(algorithms[0], slope_mask, INPUT_RASTER=args["INPUT"],
@@ -255,10 +274,20 @@ class ProcessingBackend:
                 # Native QGIS slope interpolates DEM holes. Reapply the original DEM footprint.
                 self._processing(algorithms[1], dem_valid, INPUT_RASTER=args["SOURCE_DEM"],
                                  TABLE="-inf,inf,1", **classify)
+                polygonize_regions = algorithms[3] == "gdal:raster_polygonize"
+                # A Float32 mask retains the real-valued VALUE field from the QGIS path.
                 self._processing(algorithms[2], mask, INPUT=[str(slope_mask), str(dem_valid)], REF_LAYER=str(slope_mask),
-                                 NODATA_AS_FALSE=False, NO_DATA=255, DATA_TYPE=0)
-                self._processing(algorithms[3], pixels, INPUT_RASTER=str(mask), RASTER_BAND=1)
-                self._processing(algorithms[4], output, INPUT=str(pixels), SEPARATE_DISJOINT=True)
+                                 NODATA_AS_FALSE=False, NO_DATA=255, DATA_TYPE=5 if polygonize_regions else 0)
+                if polygonize_regions:
+                    # GDAL groups adjacent valid pixels directly and respects the raster NoData mask.
+                    regions = output.with_name(output.stem + "_regions.gpkg")
+                    self._app("gdal", ["raster", "polygonize", "--format=GPKG", "--attribute-name=VALUE",
+                                       str(mask), str(regions)], directory=output.parent)
+                    self._processing(algorithms[4], output, INPUT=str(regions))
+                else:
+                    pixels = output.with_name(output.stem + "_cells.gpkg")
+                    self._processing(algorithms[3], pixels, INPUT_RASTER=str(mask), RASTER_BAND=1)
+                    self._processing(algorithms[4], output, INPUT=str(pixels), SEPARATE_DISJOINT=True)
             case "intersection" | "clip" | "difference":
                 self._processing(algorithms[0], output, **args)
             case "validate_suitability":

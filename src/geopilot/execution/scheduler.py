@@ -174,6 +174,7 @@ def run_workflow(
     except (OSError, RuntimeError, ValueError) as exc:
         status, error = "failed", f"Preflight: {exc}"
 
+    select_algorithms = getattr(backend, "algorithms_for", None)
     for node in order:
         if status == "running" and cancel is not None and cancel():
             status, error = "cancelled", "Cancellation requested before the next processing node"
@@ -181,7 +182,7 @@ def run_workflow(
             records.append(NodeRun(node.id, "skipped", error=error))
             continue
         start = _time()
-        algorithms = OPERATIONS[node.operation].algorithms
+        algorithms = select_algorithms(node.operation) if select_algorithms else OPERATIONS[node.operation].algorithms
         source_paths = {port: paths[ref] for port, ref in node.inputs}
         port_fingerprints = {port: fingerprints[ref] for port, ref in node.inputs}
         kind = output_kind(node, kinds)
