@@ -4,49 +4,43 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>GeoPilot · 空间选址工作台</title>
+  <title>GeoPilot · 地理工程工作台</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <header class="masthead">
-    <a class="brand" href="/" aria-label="GeoPilot 首页">
+  <div class="workspace">
+    <aside class="context" aria-label="工作区导航">
+      <a class="brand" href="/" aria-label="GeoPilot 首页">
       <svg class="brand-mark" width="38" height="38" viewBox="0 0 38 38" fill="none" aria-hidden="true">
         <rect width="38" height="38" rx="10" fill="#123F38"/>
         <path d="m10 15 10-5 8 4-10 5-8-4Zm0 5 8 4 10-5m-18 6 8 4 10-5" stroke="#C8EAD9" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
       </svg>
-      <span>GeoPilot<small>地理空间智能体</small></span>
-    </a>
-    <div class="masthead-state">
-      <span class="offline-label" id="service-mode">本地运行</span>
-      <span class="connection" id="connection"><i></i><span id="connection-text" role="status">连接中</span></span>
-    </div>
-  </header>
-
-  <main class="page">
-    <div class="intro">
-      <div>
-        <p class="eyebrow">GEOPILOT WORKSPACE</p>
-        <h1>空间选址工作台</h1>
-        <p class="intro-text">描述选址条件、核对图层与方案，再交由本机 QGIS 计算。每次修订都能和上版对比。</p>
-      </div>
-      <ol class="workflow" aria-label="工作流程">
-        <li class="current" id="step-project"><span>01</span> 准备工程</li>
-        <li id="step-plan"><span>02</span> 对话与核对</li>
-        <li id="step-result"><span>03</span> 查看结果</li>
-      </ol>
-    </div>
-
-    <ol class="quick-start" aria-label="快速开始">
-      <li><span class="guide-index">01</span><div><strong>选模型，载入工程</strong><p>默认离线规则。有 QGIS 就能打开示例，或填写自己的工程路径。</p></div></li>
-      <li><span class="guide-index">02</span><div><strong>描述条件，确认方案</strong><p>试试坡度、距主要道路和排除已建区，按提示核对图层及单位。</p></div></li>
-      <li><span class="guide-index">03</span><div><strong>看结果，再做修订</strong><p>在已验证结果上追加河流限制，对比面积和候选范围。</p></div></li>
-    </ol>
-
-    <div class="workspace">
-      <aside class="context card" aria-labelledby="context-title">
-        <div class="section-label">工程上下文</div>
-        <h2 id="context-title">模型与数据源</h2>
+        <span>GeoPilot<small>地理空间智能体</small></span>
+      </a>
+      <button class="button new-chat wide" type="button" id="new-chat"><span aria-hidden="true">＋</span> 新建对话</button>
+      <nav class="task-nav" aria-label="任务入口">
+        <h2 class="section-label">任务入口</h2>
+        <button class="suggestion" type="button" data-prompt="检查 QGIS 工程图层">图层体检</button>
+        <button class="suggestion" type="button" data-prompt="矢量工具">矢量工具</button>
+        <button class="suggestion" type="button" data-prompt="从 DEM 生成坡度栅格">地形分析</button>
+        <button class="suggestion" type="button" data-prompt="遥感任务">遥感影像</button>
+        <button class="suggestion" type="button" data-suitability-prompt="筛选坡度小于15°、距主要道路500米以内、排除已建区的候选地块">空间选址</button>
+      </nav>
+      <details class="settings" id="project-settings">
+        <summary>本地工程 <span id="project-label">未连接</span></summary>
+        <form id="project-form">
+          <label for="qgis-root">QGIS 安装目录</label>
+          <input id="qgis-root" autocomplete="off" spellcheck="false" placeholder="D:\software\QGIS">
+          <label for="project-path">QGIS 工程文件</label>
+          <input id="project-path" autocomplete="off" spellcheck="false" placeholder="本机 .qgz 或 .qgs 绝对路径">
+          <button type="submit" class="button button-primary wide" id="load-project">加载工程</button>
+          <button type="button" class="button button-secondary wide" id="load-demo">打开合成工程</button>
+          <p class="caption" id="project-status" role="status">可输入工程路径，或用合成工程体验选址。</p>
+        </form>
+      </details>
+      <details class="settings" id="model-settings">
+        <summary>选址模型</summary>
         <section class="model-section" aria-label="模型设置">
           <label for="model-mode">指令解析方式</label>
           <select id="model-mode" aria-describedby="model-status">
@@ -55,7 +49,7 @@
             <option value="api">自定义 API 模型</option>
             <option value="startup" id="startup-option" hidden disabled>启动时配置的模型</option>
           </select>
-          <p class="caption model-status" id="model-status" role="status">无需密钥或联网；支持下方示例中的选址与修订指令。</p>
+          <p class="caption model-status" id="model-status" role="status">离线模式可解析选址与修订指令。</p>
           <form id="model-form" autocomplete="off" hidden>
             <label for="model-endpoint">API 地址</label>
             <input type="url" id="model-endpoint" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="https://api.openai.com/v1" maxlength="2048" required aria-describedby="endpoint-help">
@@ -87,18 +81,9 @@
             </div>
           </div>
         </section>
-        <div class="setup-divider"></div>
-        <form id="project-form">
-          <label for="qgis-root">QGIS 安装目录</label>
-          <input id="qgis-root" autocomplete="off" spellcheck="false" placeholder="D:\software\QGIS">
-          <label for="project-path">QGIS 工程文件</label>
-          <input id="project-path" autocomplete="off" spellcheck="false" placeholder="本机 .qgz 或 .qgs 文件的绝对路径">
-          <button type="button" class="button button-primary wide" id="load-demo">打开内置示例</button>
-          <button type="submit" class="button button-secondary wide" id="load-project">加载我的工程</button>
-          <p class="caption" id="project-status" role="status">已安装 QGIS？可以先打开内置示例，无需准备数据。</p>
-        </form>
-        <div class="layers-section">
-          <div class="section-label layers-heading">工程图层 <span id="layer-count">0</span></div>
+      </details>
+        <details class="settings" id="project-layers" hidden>
+          <summary>工程图层 <span id="layer-count">0</span></summary>
           <ul id="layer-list" class="layer-list" aria-label="图层"><li class="caption">加载工程后查看图层及绑定。</li></ul>
           <details id="bindings" hidden>
             <summary>核对图层与计算参数</summary>
@@ -107,46 +92,58 @@
               <button type="submit" class="button button-secondary wide">提交补充信息</button>
             </form>
           </details>
-        </div>
+        </details>
       </aside>
 
-      <section class="chat card" aria-labelledby="chat-title">
-        <header class="panel-head">
-          <div>
-            <div class="section-label">对话与执行</div>
-            <h2 id="chat-title">选址助手</h2>
+      <main class="main">
+        <header class="masthead">
+          <h1 id="chat-title">地理工程工作台</h1>
+          <div class="masthead-state">
+            <span class="offline-label" id="service-mode">本地运行</span>
+            <span class="connection" id="connection"><i aria-hidden="true"></i><span id="connection-text" role="status">连接中</span></span>
+            <button class="button button-secondary" id="result-toggle" type="button" aria-controls="result-panel" aria-expanded="false" hidden>成果</button>
           </div>
-          <span class="panel-tag" id="chat-state">等待工程</span>
         </header>
-        <div class="transcript" id="transcript" role="log" aria-label="选址对话" aria-live="polite" aria-relevant="additions text">
-          <article class="message assistant">
-            <div class="message-label"><span class="chat-avatar" aria-hidden="true">G</span> GeoPilot</div>
-            <div class="message-body">加载工程后，把你的选址目标和限制告诉我。我会先整理成可核对的分析方案，确认后再执行。</div>
-          </article>
-        </div>
+        <div class="conversation">
+        <section class="chat" aria-labelledby="chat-title">
+          <div class="thread-scroll" id="thread-scroll">
+            <section class="welcome" id="welcome" aria-labelledby="welcome-title">
+              <div class="welcome-mark" aria-hidden="true"><span></span><span></span><span></span></div>
+              <h2 id="welcome-title">今天要做什么地理分析？</h2>
+              <p>描述目标和手头的数据。我会补问必要信息，生成可以核对的方案。</p>
+              <div class="starters" aria-label="任务示例">
+                <button class="suggestion starter" type="button" data-prompt="检查 QGIS 工程图层"><strong>检查工程图层</strong><span>核对数据源、类型与坐标系</span></button>
+                <button class="suggestion starter" type="button" data-prompt="给道路做 300 米缓冲"><strong>做道路缓冲</strong><span>选择线或面图层，生成缓冲区</span></button>
+                <button class="suggestion starter remote-starter" type="button" data-prompt="比较两期影像的 NDVI 变化"><strong>比较双期 NDVI</strong><span>核对波段、像元网格与有效观测</span></button>
+              </div>
+              <button class="suggestion catalog-link" type="button" data-prompt="任务目录">查看任务目录</button>
+            </section>
+            <div class="transcript" id="transcript" role="log" aria-label="工程对话" aria-live="polite" aria-relevant="additions text"></div>
+          </div>
         <div class="composer">
-          <div class="suggestions" aria-label="选址指令示例">
-            <button class="suggestion" type="button" data-prompt="筛选坡度小于15°、距主要道路500米以内、排除已建区的候选地块">试试初次选址</button>
-            <button class="suggestion" type="button" data-prompt="进一步排除距离河流100米以内的区域">追加河流限制</button>
-            <button class="suggestion" type="button" data-prompt="把主要道路距离改为800米">调整道路距离</button>
+          <div class="suggestions" id="revision-suggestions" aria-label="选址修订示例" hidden>
+            <button class="suggestion" type="button" data-suitability-prompt="进一步排除距离河流100米以内的区域">追加河流限制</button>
+            <button class="suggestion" type="button" data-suitability-prompt="把主要道路距离改为800米">调整道路距离</button>
           </div>
           <form id="message-form" class="composer-form">
-            <label for="message-text" class="sr-only">输入选址指令或回答澄清问题</label>
-            <textarea id="message-text" rows="2" maxlength="500" placeholder="输入选址条件，或回答助手的澄清问题…" required></textarea>
+            <label for="message-text" class="sr-only">描述任务或回答澄清问题</label>
+            <textarea id="message-text" rows="2" maxlength="500" placeholder="描述你想完成的任务…" required></textarea>
+            <span class="panel-tag" id="chat-state" role="status">连接中</span>
             <button class="button button-primary" id="send-message" type="submit">发送</button>
           </form>
-          <div class="caption composer-note" id="composer-note">需要先加载工程。</div>
+          <div class="caption composer-note" id="composer-note">Ctrl + Enter 发送 · 方案确认后执行</div>
         </div>
       </section>
 
-      <section class="result card" aria-labelledby="result-title">
+      <section class="result" id="result-panel" aria-labelledby="result-title" hidden>
         <header class="panel-head">
           <div>
-            <div class="section-label">地图与结果</div>
-            <h2 id="result-title">候选空间</h2>
+            <h2 id="result-title">成果</h2>
           </div>
           <span class="panel-tag" id="result-state">暂无成果</span>
         </header>
+        <div id="task-result" class="result-content" hidden></div>
+        <div id="suitability-result" hidden>
         <div class="map-filter" id="map-filter" hidden>
           <label for="map-mode">对照视图</label>
           <select id="map-mode" aria-label="地图对照视图">
@@ -190,9 +187,10 @@
           </div>
           <output id="candidate-path" hidden></output>
         </div>
+        </div>
       </section>
-    </div>
-    <footer>GeoPilot <span>·</span> 本机空间分析 <span>·</span> 方案确认后执行</footer>
-  </main>
+      </div>
+      </main>
+  </div>
 </body>
 </html>

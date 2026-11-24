@@ -4,7 +4,10 @@ from contextlib import ExitStack
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 from time import monotonic
@@ -18,6 +21,8 @@ from geopilot.web import LocalAgent, MAX_MODEL_BODY, make_server
 KEY = "fake-key--do-not-log--only-local"
 BAD_KEY = "fake-invalid-key--do-not-echo"
 PROBE = "In a fictional study area, select land with slope strictly below 15 degrees, within 500 metres of major roads, and exclude existing developed land."
+INIT_TEXT = "在研究区内找出坡度小于15度、距主要道路500米以内且排除现有建设用地的区域。"
+REVISION_TEXT = "再排除距离河流100米以内的区域"
 RESULT = {"action": "init", "slope": 15.0, "road": 500.0, "exclude_built": True}
 LAYERS = {
     "layers": [],
@@ -55,9 +60,19 @@ class ModelSettingsTests(unittest.TestCase):
                 if status != 200:
                     response = {"error": f"Upstream raw response must not escape: {BAD_KEY}"}
                 else:
-                    plan = RESULT if mode != "bad-schema" else {"unknown": BAD_KEY}
+                    if "response_format" not in payload:
+                        content = "OK"
+                    else:
+                        turn = json.loads(payload["messages"][1]["content"])
+                        if mode == "bad-schema":
+                            plan = {"unknown": BAD_KEY}
+                        elif turn["has_baseline"]:
+                            plan = {"action": "apply", "river": 100}
+                        else:
+                            plan = RESULT
+                        content = json.dumps(plan)
                     response = {"choices": [{"finish_reason": "stop", "message": {
-                        "role": "assistant", "content": json.dumps(plan),
+                        "role": "assistant", "content": content,
                     }}]}
                 raw = json.dumps(response).encode("utf-8")
                 self.send_response(status)
@@ -81,8 +96,8 @@ class ModelSettingsTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server
 
-    def _app(self):
-        service = LocalAgent(self.workspace, qgis_root=self.qgis)
+    def _app(self, *, model="rules"):
+        service = LocalAgent(self.workspace, qgis_root=self.qgis, model=model)
         self.addCleanup(service.close)
         return service, self._serve(make_server(0, service))
 
@@ -141,6 +156,65 @@ class ModelSettingsTests(unittest.TestCase):
         self.request("/session", {"model": "api", "config_id": config_id,
                                   "project": str(self.project)}, status=400)
         self.assertEqual(len(self.upstream), 1)
+
+    def test_startup_api_base_url_supports_reviewable_initial_and_revised_plans(self):
+        bindings = {"study_area": "study", "roads": "roads", "dem": "dem",
+                    "built_up": "development", "rivers": "river"}
+        geometries = {"study": "polygon", "roads": "line", "dem": "raster",
+                      "development": "polygon", "river": "line"}
+        inventory = {**LAYERS, "suggestions": bindings, "layers": [
+            {"id": name, "label": name, "geometry": geometry, "fields": ["class"], "problem": None}
+            for name, geometry in geometries.items()
+        ]}
+        with patch.dict(os.environ, {"GEOPILOT_MODEL_ENDPOINT": self.endpoint + "/",
+                                     "GEOPILOT_MODEL_NAME": "qwen-flash", "GEOPILOT_MODEL_API_KEY": KEY}), \
+             patch("geopilot.agent.project_source.inspect_source", return_value=inventory):
+            service, server = self._app(model="api")
+            created = self.request("/session", {"model": "startup", "project": str(self.project)}, server=server)
+        self.assertEqual(self.upstream, [])
+        sid = created["session_id"]
+        options = {"bindings": bindings, "dem_metres": True, "road_class_field": "class",
+                   "primary_road_classes": ["primary"], "tolerance_m2": 0.01, "tolerance_source": "synthetic"}
+        initial = self.request("/message", {"session_id": sid, "text": INIT_TEXT, "options": options}, server=server)
+        self.assertEqual(initial["state"], "preview")
+        self.assertEqual({field: initial["plan"][field] for field in RESULT}, RESULT)
+        session = service.session(sid)
+        # Seed a validated baseline to exercise the revision path without running QGIS.
+        session.baseline = {"revision": "V1"}
+        session.accepted_options = options
+        revision = self.request("/message", {"session_id": sid, "text": REVISION_TEXT,
+                                            "options": {"river_coverage": True}}, server=server)
+        self.assertEqual(revision["state"], "preview")
+        self.assertEqual((revision["plan"]["parent"], revision["plan"]["river"]), ("V1", 100))
+        self.assertNotIn("road", revision["plan"])
+        self.assertFalse(session.jobs)
+        self.assertEqual(len(self.upstream), 2)
+        for (path, auth, payload), text, baseline in zip(self.upstream, (INIT_TEXT, REVISION_TEXT), (False, True)):
+            self.assertEqual((path, auth), ("/v1/chat/completions", f"Bearer {KEY}"))
+            self.assertEqual(payload["model"], "qwen-flash")
+            self.assertEqual(json.loads(payload["messages"][1]["content"]),
+                             {"has_baseline": baseline, "user_turns": [text]})
+
+    def test_api_verification_script(self):
+        script = Path(__file__).resolve().parents[1] / "scripts" / "verify_model_api.py"
+        env = {**os.environ, "GEOPILOT_MODEL_API_KEY": KEY, "PYTHONUTF8": "1"}
+        checked = subprocess.run([sys.executable, "-B", str(script), "--endpoint", self.endpoint,
+                                  "--model", "qwen-flash"], env=env, capture_output=True,
+                                 encoding="utf-8", timeout=10)
+        self.assertEqual(checked.returncode, 0, checked.stderr or checked.stdout)
+        self.assertEqual(checked.stdout.count("[PASS]"), 3)
+        self.assertEqual(len(self.upstream), 3)
+        self.assertNotIn(KEY, checked.stdout + checked.stderr)
+
+    def test_whu_verification_requires_the_documented_key(self):
+        script = Path(__file__).resolve().parents[1] / "scripts" / "verify_model_api.py"
+        env = {**os.environ, "GEOPILOT_MODEL_API_KEY": KEY, "PYTHONUTF8": "1"}
+        env.pop("WHU_API_KEY", None)
+        checked = subprocess.run([sys.executable, "-B", str(script), "--whu"], env=env, stdin=subprocess.DEVNULL,
+                                 capture_output=True, encoding="utf-8", timeout=10)
+        self.assertEqual(checked.returncode, 1, checked.stderr or checked.stdout)
+        self.assertIn("WHU_API_KEY", checked.stdout)
+        self.assertNotIn(KEY, checked.stdout + checked.stderr)
 
     def test_wrong_origin_bad_status_invalid_response_and_size_are_safe(self):
         valid = {"endpoint": self.endpoint, "model": "demo", "api_key": KEY}

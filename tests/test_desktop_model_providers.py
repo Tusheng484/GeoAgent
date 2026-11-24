@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import socket
 import sys
 import time
 import unittest
@@ -8,7 +9,7 @@ from unittest.mock import patch
 
 from geopilot.agent.model_intent import IntentModelConfig
 from geopilot.agent.providers import (
-    ModelPlanner, OpenAIModelBackend, ProviderConfigError, ProviderError, build_model_planner,
+    ModelPlanner, OpenAIModelBackend, ProviderConfigError, ProviderError, build_model_planner, configure_api_model,
 )
 
 
@@ -19,6 +20,13 @@ def _envelope(content: str, **kwargs):
 
 
 class ModelPlannerTests(unittest.TestCase):
+    def test_recognized_revisions_without_baseline_do_not_contact_provider(self):
+        planner = ModelPlanner(lambda _: self.fail("revision cannot run without a baseline"))
+        for text in ("再排除距离河流100米以内的区域", "把主要道路距离改为700米"):
+            with self.subTest(text=text):
+                proposal = planner.propose(text, has_baseline=False)
+                self.assertIn("请先完成初始选址", proposal["question"])
+
     def test_valid_actions_are_normalized(self):
         init = ModelPlanner(lambda _: '{"action":"init","slope":15,"road":500,"exclude_built":true}')
         self.assertEqual(
@@ -102,6 +110,32 @@ class ModelPlannerTests(unittest.TestCase):
 
 
 class APIBackendTests(unittest.TestCase):
+    def test_api_connection_allows_slow_responses_and_identifies_timeouts(self):
+        def connect(_host, *, port, timeout):
+            self.assertIsNone(port)
+            if timeout < 20:
+                raise AssertionError("connection budget does not cover a 20-second response")
+            return connection.return_value
+
+        with patch("http.client.HTTPSConnection") as connection:
+            connection.side_effect = connect
+            connection.return_value.request.side_effect = TimeoutError("private socket details")
+            config = configure_api_model("https://example.invalid/v1", "example-model", "")
+            planner = ModelPlanner(OpenAIModelBackend(config))
+            with self.assertRaisesRegex(ProviderError, "模型服务请求超时") as error:
+                planner.propose("排除距河流100米以内的区域", has_baseline=True)
+        self.assertNotIn("private socket details", str(error.exception))
+
+    def test_dns_failure_is_distinct_and_does_not_expose_network_details(self):
+        cfg = IntentModelConfig("https://example.invalid/v1/chat/completions", "example-model", "dummy-secret")
+        planner = ModelPlanner(OpenAIModelBackend(cfg))
+        with patch("http.client.HTTPSConnection") as connection:
+            connection.return_value.request.side_effect = socket.gaierror(11001, "private DNS details")
+            with self.assertRaisesRegex(ProviderError, "DNS") as error:
+                planner.propose("排除距河流100米以内的区域", has_baseline=True)
+        self.assertNotIn("private DNS details", str(error.exception))
+        self.assertNotIn(cfg.api_key, str(error.exception))
+
     def test_reads_only_trusted_startup_values_without_a_request(self):
         environ = {
             "GEOPILOT_MODEL_ENDPOINT": "https://example.invalid/v1/chat/completions",
@@ -114,7 +148,8 @@ class APIBackendTests(unittest.TestCase):
             connection.assert_not_called()
         for endpoint in (
             "", "http://example.invalid/v1/chat/completions", "https://a:b@example.invalid/chat/completions",
-            "https://example.invalid/v1/chat/completions?q=credential", "https://example.invalid/",
+            "https://example.invalid/v1/chat/completions?q=credential",
+            "https://example.invalid/" + environ["GEOPILOT_MODEL_API_KEY"] + "/chat/completions",
         ):
             with self.subTest(endpoint=endpoint), self.assertRaises(ProviderConfigError):
                 build_model_planner("api", environ={**environ, "GEOPILOT_MODEL_ENDPOINT": endpoint})

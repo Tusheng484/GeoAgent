@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 import sys
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 # QGIS's bundled Python uses native DLLs beside QGIS, not inside Python/DLLs.
 # On Windows Python 3.8+ the PATH alone does not resolve extension dependencies.

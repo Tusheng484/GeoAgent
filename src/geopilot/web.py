@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from geopilot import __version__
+from geopilot.agent import engineering
 from geopilot.tools.processing import ProcessingBackend
 
 ASSETS = Path(__file__).with_name("web_assets")
@@ -112,8 +113,8 @@ def _public_layers(inventory):
 
 @dataclass
 class Session:
-    project: Path
-    qgis: Path
+    project: Path | None
+    qgis: Path | None
     directory: Path
     inventory: dict
     planner: object
@@ -127,6 +128,9 @@ class Session:
     accepted_options: dict | None = None
     counter: int = 0
     busy: bool = False
+    task_dialogue: engineering.EngineeringDialogue = field(default_factory=engineering.EngineeringDialogue)
+    last_result: dict | None = None
+    remote_sample: dict | None = None
 
     @property
     def workspace(self):
@@ -151,6 +155,8 @@ class LocalAgent:
         self.qgis_root = qgis_root
         self.model = model
         self.demo_generator = demo_generator
+        sample = demo_generator.with_name("demo_remote_sensing.py") if demo_generator else None
+        self.remote_demo_generator = sample if sample and sample.is_file() else None
         self.token = token_urlsafe(32)
         self.sessions = {}
         self.lock = Lock()
@@ -322,6 +328,17 @@ class LocalAgent:
         from geopilot.agent.dialogue import Dialogue
         from geopilot.agent.providers import api_model_planner, build_model_planner
 
+        if "standalone" in body:
+            if set(body) != {"standalone"} or body["standalone"] is not True:
+                raise ValueError("独立会话无需选择工程或模型。")
+            sid = uuid4().hex[:16]
+            directory = self.workspace / sid
+            with self.lock:
+                if len(self.sessions) >= 64:
+                    raise ValueError("当前进程会话数已达上限，请重启本地服务。")
+                directory.mkdir(exist_ok=False)
+                self.sessions[sid] = Session(None, self.qgis_root, directory, {}, Dialogue(), False)
+            return {"session_id": sid, "model_mode": "rules"}
         if set(body) - {"qgis_root", "project", "demo", "model", "config_id"}:
             raise ValueError("未知的会话参数。")
         chosen = body.get("model", "startup")
@@ -404,12 +421,16 @@ class LocalAgent:
             raise ValueError("未知的对话参数。")
         s = self.session(body.get("session_id"))
         prompt, opts = body.get("text", ""), body.get("options", {})
-        if not isinstance(prompt, str) or len(prompt) > 2400 or not isinstance(opts, dict) or set(opts) - OPTION_KEYS:
+        if (not isinstance(prompt, str) or len(prompt) > 2400 or not isinstance(opts, dict)
+                or set(opts) - (OPTION_KEYS | {"task_fields", "remote_demo"})):
             raise ValueError("对话文本或确认选项无效。")
         with s.lock:
             if s.busy:
                 raise ValueError("当前分析仍在运行。")
             s.proposal = None
+            resolved = self._engineering_message(s, prompt, opts)
+            if resolved is not None:
+                return resolved
             if prompt.strip():
                 if s.saved_generation is None:
                     planner = s.planner
@@ -490,6 +511,109 @@ class LocalAgent:
             return {"state": "preview", "proposal_id": pid,
                     "message": summary + "请核对图层及口径后再执行。", "plan": detail}
 
+    def _engineering_message(self, s, prompt, options):
+        kind, normalized = engineering.route(prompt)
+        dialogue = s.task_dialogue
+        if kind == "cancel":
+            dialogue.reset()
+            s.drafts = None
+            if s.planner is not None:
+                s.planner.reset()
+            return {"state": "guide", "action": "cancel", "message": "已取消本轮方案。可以描述下一项任务。"}
+        if kind == "guide":
+            return engineering.guide(engineering.GUIDE, (("矢量工具", "矢量工具"), ("遥感影像", "遥感任务"),
+                                                        ("DEM 坡度", "从 DEM 生成坡度栅格")))
+        if kind == "vector_guide":
+            return engineering.guide("选择一项矢量操作，或直接说出数据、分析目标和要求。", engineering.VECTOR_STARTERS)
+        if kind == "result":
+            if s.last_result is None:
+                return {"state": "guide", "message": "当前对话还没有已完成的成果。"}
+            return {"state": "guide", "action": "result", "message": s.last_result["message"],
+                    "result": s.last_result["result"]}
+        if kind in {"unsupported_remote", "remote_choice"}:
+            return engineering.clarify_remote_method()
+        if kind == "ambiguous":
+            return {"state": "guide", "message": "这条指令包含多项操作。请先指定其中一项、核对成果，再继续下一步。"}
+        if kind == "suitability":
+            dialogue.reset()
+        task = kind or dialogue.kind
+        if task not in engineering.REMOTE_TASKS and s.project is None:
+            if task in engineering.TASKS or task == "suitability":
+                return {"state": "clarify", "action": "project", "message": "这项任务需要已保存的 QGIS 工程。请打开工程或合成示例，系统会保留这条指令。"}
+            return {"state": "guide", "message": engineering.GUIDE}
+        if kind == "inventory":
+            return engineering.overview(s.inventory)
+        if task not in engineering.TASKS:
+            return None
+        s.drafts = None
+        if kind and kind != dialogue.kind and s.planner is not None:
+            s.planner.reset()
+        provided = options.get("task_fields", {})
+        if kind and dialogue.kind and kind != dialogue.kind:
+            provided = {}
+        draft = engineering.EngineeringDialogue(dialogue.kind, dict(dialogue.values))
+        issue = draft.update(kind, normalized, provided, s.inventory)
+        form = draft.form(s.inventory, s.qgis is None, self.remote_demo_generator is not None)
+        s.task_dialogue = dialogue = draft
+        if options.get("remote_demo") is True and task in engineering.REMOTE_TASKS:
+            qgis_path = dialogue.values.get("qgis_root") or s.qgis
+            if not qgis_path:
+                issue = "请先填写 QGIS 安装目录，再载入合成影像。"
+            else:
+                sample = self._remote_demo(s, _path(qgis_path, directory=True))
+                demo_fields = sample if task == "ndvi_change" else {
+                    key: sample[key] for key in ("path_a", "red_a", "nir_a", "mask_confirmed")
+                }
+                dialogue.values.update(demo_fields)
+                issue = None
+                form = dialogue.form(s.inventory, s.qgis is None, self.remote_demo_generator is not None)
+        issue = issue or dialogue.missing(form["fields"])
+        if issue:
+            return {**form, "state": "clarify", "message": issue}
+        try:
+            if task in engineering.REMOTE_TASKS:
+                from geopilot.agent.project_source import _snapshot
+
+                qgis = _path(dialogue.values.get("qgis_root") or s.qgis, directory=True)
+                path_fields = ("path_a", "path_b") if task == "ndvi_change" else ("path_a",)
+                paths = [_path(dialogue.values[field].strip()) for field in path_fields]
+                stamps = {path: _snapshot(path, raster=True) for path in paths}
+                workflow, details = engineering.plan_remote(dialogue.values, paths, qgis)
+                if any(_snapshot(path, raster=True) != stamp for path, stamp in stamps.items()):
+                    raise ValueError("影像在检查期间发生变化，请重新生成方案。")
+            else:
+                workflow, details = engineering.plan_engineering(task, dialogue.values, s.inventory)
+                qgis, stamps = s.qgis, None
+        except (OSError, RuntimeError, ValueError) as error:
+            return {**form, "state": "clarify", "message": str(error)[:1200]}
+        pid = uuid4().hex
+        s.proposal = {"id": pid, "task": task, "workflow": workflow, "qgis": qgis, "stamps": stamps}
+        return {**form, "state": "preview", "proposal_id": pid,
+                "message": f"已生成「{form['title']}」方案。请核对输入、处理口径和成果类型。",
+                "plan": {"details": details}}
+
+    def _remote_demo(self, s, qgis):
+        if self.remote_demo_generator is None:
+            raise ValueError("当前服务未配置合成影像示例。")
+        if s.remote_sample is not None:
+            return s.remote_sample
+        directory = s.directory / ("ndvi-demo-" + uuid4().hex[:6])
+        env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]), PYTHONUTF8="1")
+        for name in tuple(env):
+            if name.startswith("GEOPILOT_MODEL_"):
+                env.pop(name)
+        proc = subprocess.run([sys.executable, "-B", str(self.remote_demo_generator), str(directory),
+                               "--qgis-root", str(qgis)], capture_output=True, encoding="utf-8",
+                              errors="replace", timeout=90, env=env)
+        if proc.returncode:
+            raise RuntimeError((proc.stderr or "合成影像生成失败。")[-1200:])
+        sample = json.loads((directory / "intent.json").read_text(encoding="utf-8"))
+        s.remote_sample = {"path_a": str(directory / "scene_a.tif"), "path_b": str(directory / "scene_b.tif"),
+                           "red_a": sample["scene_a"]["red_band"], "nir_a": sample["scene_a"]["nir_band"],
+                           "red_b": sample["scene_b"]["red_band"], "nir_b": sample["scene_b"]["nir_band"],
+                           "threshold": sample["threshold"], "mask_confirmed": True}
+        return s.remote_sample
+
     def execute(self, body):
         if set(body) != {"session_id", "proposal_id", "confirmation"} or body["confirmation"] is not True:
             raise ValueError("执行要求明确确认当前方案。")
@@ -499,10 +623,12 @@ class LocalAgent:
                 raise ValueError("方案已过期、已执行或任务正在运行。")
             proposal, s.proposal = s.proposal, None
             s.busy = True
-            s.counter += 1
+            if "workflow" not in proposal:
+                s.counter += 1
             jid = uuid4().hex
             rev = f"V{s.counter}"
-            s.jobs[jid] = {"state": "running", "message": f"正在运行 {rev}。"}
+            title = engineering.TASKS[proposal["task"]] if "workflow" in proposal else rev
+            s.jobs[jid] = {"state": "running", "message": f"正在运行 {title}。"}
             self.pool.submit(self._run, s, jid, rev, proposal)
             return {"job_id": jid, "state": "running"}
 
@@ -514,25 +640,77 @@ class LocalAgent:
             return s.jobs[jid]
 
     def _run(self, session, jid, revision, proposal):
+        general = "workflow" in proposal
         try:
-            result = self._execute_revision(session, revision, proposal)
+            if general:
+                result, message = self._execute_engineering(session, proposal)
+            else:
+                result = self._execute_revision(session, revision, proposal)
+                message = f"{revision} 校验通过，候选面积 {result['area_m2']:,.2f} m²，复用 {result['reused']} 个节点。"
+                if result["delta_m2"] is not None:
+                    message += f" 比上一版 {result['delta_m2']:+,.2f} m²。"
         except Exception as exc:
             with session.lock:
                 session.jobs[jid] = {"state": "failed", "message": str(exc)[:2200] or "分析失败。"}
                 session.busy = False
             return
         with session.lock:
-            session.baseline = result
-            session.accepted_options = proposal["options"]
-            session.drafts = None
-            planner = session.planner
-            if planner is not None:
-                planner.reset()
-            session.jobs[jid] = {"state": "succeeded",
-                                 "message": f"{revision} 校验通过，候选面积 {result['area_m2']:,.2f} m²，复用 {result['reused']} 个节点。"
-                                            + (f" 比上一版 {result['delta_m2']:+,.2f} m²。" if result["delta_m2"] is not None else ""),
-                                 "result": result}
+            if not general:
+                session.baseline = result
+                session.accepted_options = proposal["options"]
+                session.drafts = None
+                if session.planner is not None:
+                    session.planner.reset()
+            session.last_result = session.jobs[jid] = {"state": "succeeded", "message": message, "result": result}
             session.busy = False
+
+    def _execute_engineering(self, session, proposal):
+        from geopilot.agent.project_source import _snapshot, inspect_source
+        from geopilot.execution.cache import NodeCache
+        from geopilot.execution.scheduler import run_workflow
+
+        task, qgis = proposal["task"], proposal["qgis"]
+        title = engineering.TASKS[task]
+        if task in engineering.REMOTE_TASKS:
+            if any(_snapshot(path, raster=True) != stamp for path, stamp in proposal["stamps"].items()):
+                raise ValueError("影像自方案检查后已变更，请重新生成方案。")
+        elif inspect_source(session.project, qgis)["review_token"] != session.inventory["review_token"]:
+            raise ValueError("工程或输入图层自载入后已变更，请重新加载工程。")
+        work = session.workspace / "tasks"
+        backend = ProcessingBackend(qgis)
+        run = run_workflow(proposal["workflow"], work, backend=backend, cache=NodeCache(work / "cache"))
+        if run.status != "succeeded":
+            raise RuntimeError(f"{run.error or '分析失败'}。运行清单：{run.manifest}")
+        labels = {"ndvi_a": "A 期 NDVI", "ndvi_b": "B 期 NDVI", "ndvi_delta": "NDVI 差值",
+                  "ndvi_classes": "变化分级", "ndvi_statistics": "质量与统计报告"}
+        artifacts = [{"label": labels.get(name, title), "path": str(artifact.path)}
+                     for name, artifact in run.outputs.items()]
+        artifacts.append({"label": "运行清单", "path": str(run.manifest)})
+        result = {"task": task, "title": title, "artifacts": artifacts,
+                  "reused": sum(node.status == "reused" for node in run.nodes)}
+        message = f"「{title}」已完成。"
+        if task == "ndvi_change":
+            report = json.loads(run.outputs["ndvi_statistics"].path.read_text(encoding="utf-8"))
+            result["quality"] = {key: report[key] for key in ("status", "threshold", "pixel_count", "common_valid_pixels",
+                                                             "common_valid_fraction", "unknown_pixels", "class_counts",
+                                                             "scene_a", "scene_b", "qa")}
+            if report["status"] == "no_valid_overlap":
+                message += "两期没有共同有效观测，无法判断 NDVI 变化。"
+            else:
+                message += (f"共同有效观测 {report['common_valid_pixels']:,}/{report['pixel_count']:,} "
+                            f"像元（{report['common_valid_fraction']:.1%}）。变化统计以共同有效像元为分母。")
+        elif task == "ndvi":
+            path = run.outputs[task].path
+            info = backend._json(backend._app("gdalinfo", ["-json", str(path)], directory=path.parent).stdout, "gdalinfo")
+            report = json.loads(info["metadata"][""]["GEOPILOT_DIAGNOSTICS"])
+            valid, total = report["valid_pixels"], report["total_pixels"]
+            result["metrics"] = {"有效像元": valid, "无效像元": total - valid}
+            message += f"有效观测 {valid:,}/{total:,} 像元。" if valid else "该影像没有有效观测。"
+        elif task == "summarize_area":
+            report = json.loads(run.outputs[task].path.read_text(encoding="utf-8"))
+            result["metrics"] = {"面积（m²）": report["area_m2"], "要素": report["feature_count"]}
+            message += f"共 {report['feature_count']:,} 个要素，投影平面面积合计 {report['area_m2']:,.2f} m²。"
+        return result, message
 
     def _execute_revision(self, s, rev, proposal):
         from geopilot.agent.project_source import prepare_source

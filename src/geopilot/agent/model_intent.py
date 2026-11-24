@@ -6,6 +6,7 @@ from ipaddress import ip_address
 import json
 import math
 import re
+import socket
 from typing import Callable
 from urllib.parse import urlsplit
 
@@ -151,6 +152,10 @@ def post_chat_completions(config: IntentModelConfig, request: bytes) -> bytes:
             raw = response.read(_MAX_RESPONSE_BYTES + 1)
     except ModelIntentError:
         raise
+    except socket.gaierror:
+        raise ModelIntentError("模型地址 DNS 解析失败") from None
+    except TimeoutError:
+        raise ModelIntentError("模型接口请求超时") from None
     except (OSError, ValueError, http.client.HTTPException):
         raise ModelIntentError("模型接口请求失败或超时") from None
     finally:

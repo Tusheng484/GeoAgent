@@ -13,6 +13,7 @@ import time
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from geopilot.agent.dialogue import Dialogue
 from geopilot.agent.model_intent import IntentModelConfig, ModelIntentError, post_chat_completions
 
 
@@ -20,6 +21,7 @@ _MAX_TEXT = 1200
 _MAX_TURNS = 3
 _MAX_WIRE = 32_768
 _MAX_RESULT = 4096
+_API_TIMEOUT_SECONDS = 30.0
 
 # User-entered analysis prose only. No dataset contents, paths, or credentials
 # are used to build a message; this also blocks common pasted non-prose inputs.
@@ -171,7 +173,12 @@ class ModelPlanner:
             if self._has_baseline is not has_baseline:
                 self._pending = []
                 self._has_baseline = has_baseline
-            turns = (self._pending + [text.strip()])[-_MAX_TURNS:]
+            text = text.strip()
+            # A recognized revision needs a validated baseline, even with an API model.
+            if not has_baseline and not self._pending:
+                if Dialogue().propose(text, has_baseline=True).get("action") == "apply":
+                    return {"question": _QUESTION["baseline"]}
+            turns = (self._pending + [text])[-_MAX_TURNS:]
             messages = [
                 {"role": "system", "content": _SYSTEM},
                 {"role": "user", "content": json.dumps(
@@ -214,6 +221,10 @@ class OpenAIModelBackend:
 def _api_failure(error: ModelIntentError) -> ProviderError:
     """Map only known transport outcomes, never an upstream message/body."""
     message = str(error)
+    if message == "模型地址 DNS 解析失败":
+        return ProviderError("模型服务域名无法解析（DNS），请检查 API 地址和当前网络能否解析该域名。")
+    if message == "模型接口请求超时":
+        return ProviderError("模型服务请求超时，请稍后重试。")
     if message == "模型接口请求失败或超时":
         return ProviderError("无法连接模型服务或请求超时，请检查地址和网络。")
     status = re.fullmatch(r"模型接口返回 HTTP ([1-5][0-9]{2})", message)
@@ -231,8 +242,10 @@ def _api_failure(error: ModelIntentError) -> ProviderError:
     return ProviderError("模型服务返回了不兼容的响应。")
 
 
-def configure_api_model(endpoint: str, model: str, api_key: str) -> IntentModelConfig:
-    """Normalize a browser-supplied base URL or full chat-completions URL."""
+def configure_api_model(
+    endpoint: str, model: str, api_key: str, *, timeout_seconds: float = _API_TIMEOUT_SECONDS,
+) -> IntentModelConfig:
+    """Normalize a base URL or full chat-completions URL."""
     if (type(endpoint) is not str or not 1 <= len(endpoint) <= 2048 or
             not endpoint.isascii() or re.search(r"[\x00-\x20\x7f\\?#]", endpoint)):
         raise ProviderConfigError("请输入 OpenAI 兼容 API 地址；请勿在 URL 中附加凭据、参数或片段。")
@@ -252,7 +265,7 @@ def configure_api_model(endpoint: str, model: str, api_key: str) -> IntentModelC
         normalized = urlunsplit((parts.scheme, parts.netloc, path, "", ""))
         if len(normalized) > 1200:
             raise ValueError("Address too long")
-        return IntentModelConfig(normalized, model, api_key or None)
+        return IntentModelConfig(normalized, model, api_key or None, timeout_seconds=timeout_seconds)
     except ValueError:
         raise ProviderConfigError("请输入有效的 HTTPS API 地址；只有本机回环地址可以使用 HTTP。") from None
 
@@ -342,9 +355,9 @@ class CLIModelBackend:
                     pass
 
 
-def _timeout(env: Mapping[str, str]) -> float:
+def _timeout(env: Mapping[str, str], default: float) -> float:
     try:
-        value = float(env.get("GEOPILOT_MODEL_TIMEOUT", "15"))
+        value = float(env.get("GEOPILOT_MODEL_TIMEOUT", str(default)))
         if math.isfinite(value) and 0 < value <= 60:
             return value
     except (TypeError, ValueError):
@@ -385,18 +398,18 @@ def build_model_planner(mode: str, *, environ: Mapping[str, str] | None = None) 
     if mode not in {"api", "cli"}:
         raise ProviderConfigError("模型模式必须是 rules、api 或 cli")
     env = os.environ if environ is None else environ
-    timeout = _timeout(env)
-    api_key = env.get("GEOPILOT_MODEL_API_KEY") or None
+    timeout = _timeout(env, _API_TIMEOUT_SECONDS if mode == "api" else 15.0)
+    api_key = env.get("GEOPILOT_MODEL_API_KEY", "")
     if mode == "cli":
         return ModelPlanner(_cli_config(env, timeout), forbidden_text=(api_key or "",))
     try:
-        config = IntentModelConfig(
-            endpoint=env.get("GEOPILOT_MODEL_ENDPOINT", ""),
-            model=env.get("GEOPILOT_MODEL_NAME", ""),
+        config = configure_api_model(
+            env.get("GEOPILOT_MODEL_ENDPOINT", ""),
+            env.get("GEOPILOT_MODEL_NAME", ""),
             api_key=api_key,
             timeout_seconds=timeout,
         )
-    except (TypeError, ValueError):
+    except ProviderConfigError:
         raise ProviderConfigError(
             "请检查 GEOPILOT_MODEL_ENDPOINT、GEOPILOT_MODEL_NAME 及可选的 GEOPILOT_MODEL_API_KEY"
         ) from None

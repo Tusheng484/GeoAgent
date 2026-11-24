@@ -94,7 +94,58 @@ class BrowserAgentAcceptance(TestCase):
                 self.assertEqual(row["state"], "succeeded", row.get("message"))
                 return row["result"]
             sleep(0.25)
-        self.fail("GeoPilot did not finish the local suitability job")
+        self.fail("GeoPilot did not finish the local job")
+
+    def test_preview_and_run_ndvi_demo_without_a_project(self):
+        sid = self._post("session", {"standalone": True})["session_id"]
+        prompt = "比较两期影像的 NDVI 变化"
+        result = self._post("message", {"session_id": sid, "text": prompt})
+        self.assertEqual(result["state"], "clarify")
+        preview = self._post("message", {"session_id": sid, "options": {"remote_demo": True}})
+        self.assertEqual(preview["state"], "preview", preview)
+        self.assertIn("4 × 4", preview["plan"]["details"]["像元网格"])
+        payload = {"session_id": sid, "proposal_id": preview["proposal_id"], "confirmation": True}
+        result = self._wait_for_job(sid, self._post("execute", payload)["job_id"])
+        self.assertEqual(result["quality"]["common_valid_pixels"], 12)
+        self.assertEqual(result["quality"]["unknown_pixels"], 4)
+        self.assertEqual(result["quality"]["class_counts"], {"decrease": 3, "stable": 6, "increase": 3})
+        self.assertTrue(all(Path(item["path"]).is_file() for item in result["artifacts"]))
+        recalled = self._post("message", {"session_id": sid, "text": "查看上次结果"})
+        self.assertEqual(recalled["result"], result)
+        self._post("message", {"session_id": sid, "text": "计算单景 NDVI"})
+        preview = self._post("message", {"session_id": sid, "options": {"remote_demo": True}})
+        self.assertEqual(preview["state"], "preview", preview)
+        payload = {"session_id": sid, "proposal_id": preview["proposal_id"], "confirmation": True}
+        result = self._wait_for_job(sid, self._post("execute", payload)["job_id"])
+        self.assertEqual(result["metrics"], {"有效像元": 14, "无效像元": 2})
+        self.assertEqual(len(result["artifacts"]), 2)
+
+    def test_project_dialogue_runs_registered_engineering_tasks(self):
+        project = self._post("session", {"demo": True})
+        sid = project["session_id"]
+        for prompt, values, task, suffix in (
+            ("做 30 米缓冲", {"input": project["bindings"]["roads"]}, "buffer", ".gpkg"),
+            ("裁剪地块", {"input": project["bindings"]["study_area"],
+                      "overlay": project["bindings"]["built_up"]}, "clip", ".gpkg"),
+            ("做多边形相交", {"input": project["bindings"]["study_area"],
+                          "overlay": project["bindings"]["built_up"]}, "intersection", ".gpkg"),
+            ("做多边形差集", {"input": project["bindings"]["study_area"],
+                          "overlay": project["bindings"]["built_up"]}, "difference", ".gpkg"),
+            ("把道路重投影", {"input": project["bindings"]["roads"]}, "reproject", ".gpkg"),
+            ("生成坡度栅格", {"input": project["bindings"]["dem"], "metres": True}, "slope", ".tif"),
+            ("统计多边形面积", {"input": project["bindings"]["study_area"]}, "summarize_area", ".json"),
+        ):
+            with self.subTest(task=task):
+                response = self._post("message", {"session_id": sid, "text": prompt})
+                self.assertEqual(response["state"], "clarify")
+                preview = self._post("message", {"session_id": sid, "options": {"task_fields": values}})
+                self.assertEqual(preview["state"], "preview", preview)
+                payload = {"session_id": sid, "proposal_id": preview["proposal_id"], "confirmation": True}
+                result = self._wait_for_job(sid, self._post("execute", payload)["job_id"])
+                self.assertEqual(result["task"], task)
+                self.assertTrue(any(Path(item["path"]).suffix == suffix and Path(item["path"]).is_file()
+                                    for item in result["artifacts"]))
+        self.assertIsNone(self.service.session(sid).baseline)
 
     def _assert_result(self, result, *, revision, parent, area, reused, delta):
         self.assertEqual((result["revision"], result["parent"]), (revision, parent))

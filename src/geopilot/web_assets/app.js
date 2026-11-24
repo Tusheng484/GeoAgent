@@ -1,11 +1,11 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
-const steps = ["project", "plan", "result"];
-const state = { token: "", session: "", proposal: null, busy: false, job: "", path: "", current: null, previous: null, modelConfig: "", modelExpires: 0, modelTimer: 0, startupModel: "rules", rememberAvailable: false, saved: null, sessionMode: "" };
+const state = { token: "", session: "", proposal: null, busy: false, job: "", path: "", current: null, previous: null, modelConfig: "", modelExpires: 0, modelTimer: 0, startupModel: "rules", rememberAvailable: false, saved: null, sessionMode: "", taskForm: null, resume: "", project: false, latestSuitability: null, latestResult: null };
 const roles = {
   study_area: "研究区", roads: "道路", dem: "数字高程模型（DEM）", built_up: "已建区", rivers: "河流中心线或水域面",
 };
 const transcript = $("transcript");
+const threadScroll = $("thread-scroll");
 const input = $("message-text");
 const suggestions = [...document.querySelectorAll(".suggestion")];
 const fields = $("binding-fields");
@@ -27,14 +27,19 @@ function text(value) {
 }
 
 function tell(value, kind = "assistant") {
+  $("welcome").hidden = true;
   const node = make("article", "message " + kind);
   const label = make("div", "message-label");
   if (kind !== "user") label.append(make("span", "chat-avatar", "G"));
   label.append(document.createTextNode(kind === "user" ? "你" : "GeoPilot"));
   node.append(label, make("div", "message-body", value));
   transcript.append(node);
-  transcript.scrollTop = transcript.scrollHeight;
+  scrollThread();
   return node;
+}
+
+function scrollThread() {
+  threadScroll.scrollTop = threadScroll.scrollHeight;
 }
 
 function flag(id, value, kind = "") {
@@ -42,13 +47,9 @@ function flag(id, value, kind = "") {
   $(id).className = "panel-tag" + (kind ? " " + kind : "");
 }
 
-function step(active) {
-  for (const name of steps) {
-    const node = $("step-" + name);
-    node.classList.toggle("current", name === active);
-    if (active === name) node.setAttribute("aria-current", "step");
-    else node.removeAttribute("aria-current");
-  }
+function openResults(open) {
+  $("result-panel").hidden = !open;
+  $("result-toggle").setAttribute("aria-expanded", String(open));
 }
 
 function controls() {
@@ -62,16 +63,17 @@ function controls() {
     "保存后会替换此前配置，密钥由 Windows 为当前用户加密。" :
     "密钥会由 Windows 为当前用户加密保存，重启后可继续使用。";
   const enabled = free && !!state.session;
+  $("new-chat").disabled = !free;
   $("send-message").disabled = !enabled;
   input.disabled = !enabled;
   suggestions.forEach((node) => { node.disabled = !enabled; });
-  $("binding-form").querySelectorAll("button, input, select").forEach((node) => { node.disabled = !enabled; });
+  $("binding-form").querySelectorAll("button, input, select").forEach((node) => { node.disabled = !enabled || !state.project; });
+  state.taskForm?.querySelectorAll("button, input, select").forEach((node) => { node.disabled = !enabled; });
   if (state.proposal) {
     state.proposal.confirm.disabled = !enabled;
     state.proposal.revise.disabled = !enabled;
   }
-  $("composer-note").textContent = !state.session ? "需要先加载工程。" :
-    state.job ? "后台任务执行期间请等待。" : "Ctrl + Enter 发送 · 执行前需要确认";
+  $("composer-note").textContent = state.job ? "正在本机执行，可以在任务完成后继续对话。" : "Ctrl + Enter 发送 · 方案确认后执行";
 }
 
 function busy(on) {
@@ -133,6 +135,7 @@ async function connect() {
     setSaved(data.saved_api);
     $("model-mode").value = state.saved ? "saved" : "rules";
     applyModelMode();
+    await newChat();
   } catch (error) {
     $("connection").classList.add("offline");
     $("connection-text").textContent = "服务未连接";
@@ -240,6 +243,8 @@ async function testModel() {
     // Display only locally defined, exact service errors; never reflect provider response text.
     const safe = new Set([
       "模型服务认证失败，请检查 API Key 和访问权限。",
+      "模型服务域名无法解析（DNS），请检查 API 地址和当前网络能否解析该域名。",
+      "模型服务请求超时，请稍后重试。",
       "无法连接模型服务或请求超时，请检查地址和网络。",
       "模型服务未接受请求，请检查接口地址、模型名称及 JSON 输出支持。",
       "模型服务达到请求或用量限制，请稍后再试。",
@@ -290,11 +295,17 @@ async function forgetModel() {
     if (state.sessionMode === "saved") {
       state.session = "";
       state.sessionMode = "";
+      state.project = false;
+      state.taskForm?.remove();
+      state.taskForm = null;
       retire("已忘记此方案使用的 API 配置。请重新加载工程。");
       flag("chat-state", "请重新加载工程", "working");
       $("service-mode").textContent = "本地运行";
+      $("project-label").textContent = "需重新连接";
+      $("project-layers").hidden = true;
       $("project-status").textContent = "已禁用使用旧 API 的会话。请重新加载工程。";
-      step("project");
+      $("model-settings").open = false;
+      showProjectSettings();
     }
     modelStatus("已忘记保存的 API 配置，当前选择为离线规则。", "success");
   } catch {
@@ -312,6 +323,7 @@ function layerItems(data) {
 function renderLayers(data) {
   const layers = layerItems(data);
   const list = $("layer-list");
+  $("project-layers").hidden = false;
   $("layer-count").textContent = String(layers.length);
   list.replaceChildren();
   if (!layers.length) list.append(make("li", "caption", "没有可列出的工程图层。"));
@@ -426,14 +438,49 @@ function retire(reason) {
 function clearResult() {
   state.current = null;
   state.previous = null;
+  state.latestSuitability = state.latestResult = null;
   $("map-filter").hidden = true;
   state.path = "";
   for (const id of ["metric-area", "metric-count"]) $(id).textContent = "—";
   for (const id of ["compare-panel", "candidate-path", "copy-path", "file-actions"]) $(id).hidden = true;
   $("candidate-path").textContent = "";
   $("result-note").textContent = "如需查看完整空间属性，请在 QGIS 中打开成果文件。";
+  $("result-title").textContent = "成果";
+  $("task-result").replaceChildren();
+  $("task-result").hidden = $("suitability-result").hidden = true;
+  $("result-toggle").hidden = true;
+  $("revision-suggestions").hidden = true;
+  openResults(false);
   flag("result-state", "暂无成果");
   emptyMap("等待分析成果", "执行选址后，在此查看候选区预览");
+}
+
+async function newChat() {
+  if (!state.token || state.busy || state.job) return;
+  busy(true);
+  try {
+    const data = await request("/session", { standalone: true });
+    state.session = data.session_id;
+    state.sessionMode = "rules";
+    state.project = false;
+    state.proposal = null;
+    state.resume = "";
+    state.taskForm = null;
+    transcript.replaceChildren();
+    $("welcome").hidden = false;
+    $("service-mode").textContent = "本地运行";
+    $("project-label").textContent = "未连接";
+    $("project-layers").hidden = $("bindings").hidden = true;
+    $("project-settings").open = false;
+    input.value = "";
+    clearResult();
+    flag("chat-state", "可发送", "active");
+  } catch (error) {
+    tell(error.message, "error");
+    flag("chat-state", "会话不可用", "error");
+  } finally {
+    busy(false);
+  }
 }
 
 async function loadProject(demo) {
@@ -465,6 +512,7 @@ async function loadProject(demo) {
     const data = await request("/session", payload, 120000);
     if (typeof data.session_id !== "string" || !data.session_id) throw new Error("本机服务未返回工程会话");
     state.session = data.session_id;
+    state.project = true;
     state.sessionMode = data.model_mode || model;
     const usedModel = model === "rules" ? "离线规则" : model === "saved" ? "已保存的 API" :
       model === "api" ? "自定义 API" : state.startupModel === "cli" ? "启动 CLI" : "启动 API";
@@ -475,17 +523,16 @@ async function loadProject(demo) {
     }
     state.proposal = null;
     input.value = "";
-    transcript.replaceChildren();
+    state.taskForm?.remove();
+    state.taskForm = null;
     clearResult();
     renderLayers(data);
     renderBindings(data);
     status.textContent = (demo ? "已打开合成数据示例" : "已加载本机工程") + " · " + usedModel;
-    const needs = Array.isArray(data.needs) ? data.needs.map((item) => Object.hasOwn(roles, item) ? roles[item] : text(item)).filter(Boolean).join("、") : text(data.needs);
-    if (needs || (Array.isArray(data.needs) && data.needs.length)) $("bindings").open = true;
-    tell(text(data.message) || (demo ? "示例工程已加载。可先提交初次选址，再追加 100 米河流限制，最后调整道路距离。" : "工程已加载。可以开始描述初次选址条件。"));
-    if (needs) tell("请补充工程图层绑定：" + needs + "。");
+    $("project-label").textContent = demo ? "合成示例" : "已连接";
+    $("project-settings").open = false;
+    tell(demo ? "已加载合成工程。可以检查图层、做工程分析，或开始选址。" : "已加载工程。请选择任务或继续描述目标。");
     flag("chat-state", "可发送指令", "active");
-    step("plan");
     ready = true;
   } catch (error) {
     status.textContent = error.message;
@@ -496,7 +543,11 @@ async function loadProject(demo) {
     }
   } finally {
     busy(false);
-    if (ready) input.focus();
+    if (ready && state.resume) {
+      const pending = state.resume;
+      state.resume = "";
+      await sendMessage(pending, "resume");
+    } else if (ready) input.focus();
   }
 }
 
@@ -524,8 +575,11 @@ function showPreview(data) {
     return;
   }
   const card = make("div", "proposal-card");
-  card.append(make("h3", "", "执行前核对"));
+  card.append(make("h3", "", data.title || "执行前核对"));
   const rows = make("ul");
+  for (const [label, value] of Object.entries(data.plan?.details || {})) {
+    rows.append(make("li", "", label + " · " + text(value)));
+  }
   for (const [key, val] of Object.entries(data.plan || {})) {
     if (!Object.hasOwn(planLabels, key) || val == null || (typeof val === "object" && !Array.isArray(val))) continue;
     const value = typeof val === "boolean" ? (val ? "是" : "否") : (Object.hasOwn(planValues, val) ? planValues[val] : text(val));
@@ -541,45 +595,140 @@ function showPreview(data) {
   if (rows.childNodes.length) card.append(rows);
   const buttons = make("div", "proposal-actions");
   const confirm = make("button", "button button-primary", "确认并执行");
-  const revise = make("button", "button button-secondary", "继续修改");
+  const revise = make("button", "button button-secondary", data.fields ? "调整参数" : "继续修改");
   confirm.type = revise.type = "button";
   buttons.append(confirm, revise);
   const status = make("p", "caption proposal-status", "仅在确认后执行。");
   card.append(buttons, status);
   transcript.append(card);
-  transcript.scrollTop = transcript.scrollHeight;
+  scrollThread();
   state.proposal = { id, confirm, revise, status };
   confirm.addEventListener("click", () => execute(id));
   revise.addEventListener("click", () => {
     if (state.busy || state.proposal?.id !== id) return;
     retire("已关闭此预览。请输入修改后的条件。");
-    flag("chat-state", "等待修改", "active");
-    input.focus();
+    flag("chat-state", "等待修改", "working");
+    if (data.fields) renderTaskForm(data);
+    else input.focus();
   });
   flag("chat-state", "等待确认", "working");
-  step("plan");
 }
 
-async function sendMessage(raw, optionOnly = false) {
+function renderTaskForm(data) {
+  state.taskForm?.remove();
+  const form = make("form", "task-form proposal-card");
+  form.append(make("h3", "", data.title || "补充任务参数"));
+  const grid = make("div", "task-fields");
+  for (const field of data.fields || []) {
+    const label = make("label", "task-field task-" + field.type);
+    const control = make(field.type === "select" ? "select" : "input");
+    control.name = field.key;
+    if (field.type === "checkbox") {
+      control.type = "checkbox";
+      control.checked = field.value === true;
+      label.append(control, make("span", "", field.label));
+    } else {
+      label.append(make("span", "", field.label), control);
+      if (field.type === "select") {
+        addOption(control, "", "请选择");
+        for (const choice of field.choices || []) addOption(control, choice.value, choice.label + " · " + choice.source);
+      } else if (field.type === "number") {
+        control.type = "number";
+        control.min = field.min;
+        if (field.max != null) control.max = field.max;
+        control.step = field.step || "any";
+      } else {
+        control.spellcheck = false;
+        control.maxLength = 1000;
+        control.autocomplete = "off";
+      }
+      control.value = field.value ?? "";
+    }
+    grid.append(label);
+  }
+  form.append(grid);
+  const actions = make("div", "proposal-actions");
+  const submit = make("button", "button button-primary", "生成方案");
+  submit.type = "submit";
+  actions.append(submit);
+  if (data.demo) {
+    const demo = make("button", "button button-secondary", "用合成影像体验");
+    demo.type = "button";
+    demo.addEventListener("click", () => sendMessage("", "remote-demo"));
+    actions.append(demo);
+  }
+  form.append(actions);
+  form.addEventListener("submit", (event) => { event.preventDefault(); sendMessage("", "task"); });
+  state.taskForm = form;
+  transcript.append(form);
+  scrollThread();
+}
+
+function collectTaskFields() {
+  if (!state.taskForm) return {};
+  return Object.fromEntries([...state.taskForm.elements].filter((field) => field.name).map((field) => [
+    field.name, field.type === "checkbox" ? field.checked :
+      field.type === "number" ? (field.value === "" ? null : Number(field.value)) : field.value.trim(),
+  ]));
+}
+
+async function sendMessage(raw, source = "text") {
   if (!state.session || state.busy || state.job) return;
   const intent = raw.trim();
-  if (!intent && !optionOnly) return;
+  if (!intent && source === "text") return;
+  const options = state.project ? collectOptions() : {};
+  if (state.taskForm) options.task_fields = collectTaskFields();
+  if (source === "remote-demo") options.remote_demo = true;
   retire("已由后续指令替代。");
-  tell(optionOnly ? "已提交图层绑定与分析参数" : intent, "user");
-  if (!optionOnly) input.value = "";
+  if (source !== "resume") {
+    tell(intent || (source === "remote-demo" ? "使用合成影像" : "已补充任务信息"), "user");
+    if (intent) input.value = "";
+  }
   flag("chat-state", "整理中", "working");
   busy(true);
   try {
-    const data = await request("/message", { session_id: state.session, text: intent, options: collectOptions() }, 60000);
+    const data = await request("/message", { session_id: state.session, text: intent, options }, source === "remote-demo" ? 120000 : 60000);
+    if (data.state !== "guide" || data.action === "cancel") {
+      state.taskForm?.remove();
+      state.taskForm = null;
+    }
+    if (data.action !== "project") state.resume = "";
     if (data.state === "clarify") {
       flag("chat-state", "需要补充", "working");
       tell(text(data.message) || "请补充分析所需的信息。");
-      if (/bind|layer|field|coverage|tolerance|dem|图层|字段|覆盖|单位|高程|容差|道路类别/i.test(text(data.needs) + " " + text(data.message))) $("bindings").open = true;
+      if (data.action === "project") {
+        state.resume = intent;
+        const attach = make("button", "button button-secondary", "设置本地工程");
+        attach.type = "button";
+        attach.addEventListener("click", showProjectSettings);
+        transcript.append(attach);
+      } else if (data.fields) {
+        renderTaskForm(data);
+      } else if (state.project && data.needs?.length) {
+        $("project-layers").open = $("bindings").open = true;
+        const bind = make("button", "button button-secondary", "前往图层绑定");
+        bind.type = "button";
+        bind.addEventListener("click", () => $("bindings").querySelector("summary").focus());
+        transcript.append(bind);
+      }
     } else if (data.state === "preview") {
       tell(text(data.message) || "请核对下面的执行方案。");
       showPreview(data);
     } else {
-      tell(text(data.message) || "该指令没有生成可执行方案。");
+      tell(text(data.message) || "请描述要完成的任务。");
+      if (data.starters?.length) {
+        const choices = make("div", "guide-actions");
+        for (const item of data.starters) {
+          const button = make("button", "button button-secondary", item.label);
+          button.type = "button";
+          button.addEventListener("click", () => sendMessage(item.prompt));
+          choices.append(button);
+        }
+        transcript.append(choices);
+      }
+      if (data.action === "layers") $("project-layers").open = true;
+      if (data.action === "result" && state.latestResult) presentResult(state.latestResult);
+      if (state.taskForm) transcript.append(state.taskForm);
       flag("chat-state", "可发送指令", "active");
     }
   } catch (error) {
@@ -588,8 +737,14 @@ async function sendMessage(raw, optionOnly = false) {
     if (intent) input.value = intent;
   } finally {
     busy(false);
-    if (!optionOnly && !state.proposal) input.focus();
+    if (source === "text" && !state.taskForm && !state.proposal) input.focus();
+    scrollThread();
   }
+}
+
+function showProjectSettings() {
+  $("project-settings").open = true;
+  $("project-path").focus();
 }
 
 async function execute(id) {
@@ -605,7 +760,6 @@ async function execute(id) {
     flag("chat-state", "QGIS 执行中", "working");
     flag("result-state", "计算中", "working");
     tell(text(data.message) || "已提交本机 QGIS，正在计算。");
-    step("result");
   } catch (error) {
     proposal.status.textContent = "提交未获确认，请核对错误后重试。";
     tell(error.message, "error");
@@ -641,13 +795,19 @@ async function watchJob(job) {
     if (data.state === "running" || data.state === "queued") continue;
     if (data.state === "succeeded") {
       state.job = "";
-      flag("chat-state", "可继续修订", "active");
-      const done = tell(text(data.message) || "选址完成。可以继续追加条件或调整距离。");
-      const resultLink = make("a", "result-jump", "查看地图与成果");
-      resultLink.href = "#result-title";
+      flag("chat-state", "可继续对话", "active");
+      const done = tell(text(data.message) || "任务完成。");
+      const resultLink = make("button", "button button-secondary result-jump", "查看成果");
+      resultLink.type = "button";
+      const result = data.result || {};
+      const view = { result, message: data.message, prior: state.latestSuitability };
+      if (!result.task) state.latestSuitability = result;
+      state.latestResult = view;
+      resultLink.addEventListener("click", () => { presentResult(view); revealResults(); });
       done.append(resultLink);
-      showResult(data.result || {}, data.message);
-      transcript.scrollTop = transcript.scrollHeight;
+      if (!result.task) $("revision-suggestions").hidden = false;
+      presentResult(view);
+      scrollThread();
       controls();
       return;
     }
@@ -673,7 +833,86 @@ async function watchJob(job) {
     watchJob(job);
   }, { once: true });
   card.append(retry);
-  transcript.scrollTop = transcript.scrollHeight;
+  scrollThread();
+}
+
+function revealResults(focus = true) {
+  openResults(true);
+  if (focus) $("result-title").scrollIntoView({ block: "nearest" });
+}
+
+function presentResult({ result, message, prior }) {
+  $("result-toggle").hidden = false;
+  $("task-result").hidden = !result.task;
+  $("suitability-result").hidden = !!result.task;
+  if (result.task) showTaskResult(result);
+  else {
+    $("result-title").textContent = "选址成果";
+    showResult(result, message, prior);
+  }
+  revealResults(false);
+}
+
+function showTaskResult(result) {
+  $("result-title").textContent = result.title;
+  flag("result-state", result.quality?.status === "no_valid_overlap" ? "无共同观测" : "执行完成", "active");
+  const panel = $("task-result");
+  panel.replaceChildren();
+  const metrics = { ...result.metrics };
+  if (result.quality) {
+    const quality = result.quality;
+    metrics["共同有效 / 总像元"] = quality.common_valid_pixels + " / " + quality.pixel_count;
+    metrics["共同覆盖率"] = numberFormat.format(quality.common_valid_fraction * 100) + "%";
+    metrics["未知像元"] = quality.unknown_pixels;
+    if (quality.status !== "no_valid_overlap") {
+      for (const [name, label] of Object.entries({ decrease: "减少", stable: "稳定", increase: "增加" })) {
+        const count = quality.class_counts[name];
+        metrics[label] = numberFormat.format(count) + " · " + numberFormat.format(count / quality.common_valid_pixels * 100) + "%";
+      }
+    }
+  }
+  const grid = make("div", "metrics");
+  for (const [key, value] of Object.entries(metrics)) {
+    const cell = make("div", "metric");
+    cell.append(make("span", "", key), make("strong", "", typeof value === "number" ? numberFormat.format(value) : value));
+    grid.append(cell);
+  }
+  if (grid.childElementCount) panel.append(grid);
+  if (result.quality) {
+    const quality = result.quality;
+    panel.append(make("p", "caption", "增减按共同有效像元统计，代表植被指数变化。"));
+    const diagnostics = make("details", "qa-details");
+    diagnostics.append(make("summary", "", "观测与质量检查"));
+    diagnostics.append(make("p", "caption",
+      "A 期有效 " + numberFormat.format(quality.scene_a.valid_pixels) +
+      " · B 期有效 " + numberFormat.format(quality.scene_b.valid_pixels) +
+      " · 变化阈值 ±" + numberFormat.format(quality.threshold)));
+    if (quality.qa.passed) diagnostics.append(make("p", "caption", "网格、共同有效掩膜、差值和分级均已校验。"));
+    panel.append(diagnostics);
+  }
+  const list = make("ul", "artifact-list");
+  for (const artifact of result.artifacts || []) {
+    const row = make("li");
+    const path = make("code", "", artifact.path);
+    const copy = make("button", "button button-secondary", "复制路径");
+    copy.type = "button";
+    copy.setAttribute("aria-label", "复制" + artifact.label + "路径");
+    copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(artifact.path);
+        copy.textContent = "已复制";
+      } catch {
+        const range = document.createRange();
+        range.selectNodeContents(path);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+    });
+    row.append(make("strong", "", artifact.label), copy, path);
+    list.append(row);
+  }
+  panel.append(list);
 }
 
 function numeric(value) {
@@ -682,12 +921,12 @@ function numeric(value) {
   return null;
 }
 
-function showResult(result, message) {
+function showResult(result, message, prior) {
   const area = numeric(result.area_m2 ?? result.candidate_area_m2);
   const count = numeric(result.feature_count ?? result.count ?? result.candidate_count)
     ?? (Array.isArray(result.geojson?.features) ? result.geojson.features.length : null);
   const revision = text(result.revision || result.version);
-  state.previous = state.current;
+  state.previous = prior && { area: numeric(prior.area_m2), revision: text(prior.revision), geo: prior.geojson || null };
   state.current = { area, revision, geo: result.geojson || null, mapNote: text(result.map_note) };
   const oldArea = state.previous?.area ?? null;
   const delta = numeric(result.delta_m2) ?? (area !== null && oldArea !== null ? area - oldArea : null);
@@ -905,7 +1144,7 @@ $("project-form").addEventListener("submit", (event) => {
 $("load-demo").addEventListener("click", () => loadProject(true));
 $("binding-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  sendMessage("", true);
+  sendMessage("", "bindings");
 });
 $("message-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -919,10 +1158,20 @@ input.addEventListener("keydown", (event) => {
 });
 for (const button of suggestions) {
   button.addEventListener("click", () => {
-    input.value = button.dataset.prompt || "";
+    const prompt = button.dataset.prompt || button.dataset.suitabilityPrompt || "";
+    if (button.classList.contains("catalog-link")) {
+      sendMessage(prompt);
+      return;
+    }
+    input.value = prompt;
     input.focus();
   });
 }
+$("new-chat").addEventListener("click", () => { newChat(); });
+$("result-toggle").addEventListener("click", () => {
+  if ($("result-panel").hidden) revealResults();
+  else openResults(false);
+});
 $("model-mode").addEventListener("change", applyModelMode);
 $("remember-model").addEventListener("click", rememberModel);
 $("forget-model").addEventListener("click", () => toggleForget($("forget-panel").hidden));
@@ -942,5 +1191,4 @@ for (const id of ["model-endpoint", "model-name", "model-key"]) {
     controls();
   });
 }
-step("project");
 connect();

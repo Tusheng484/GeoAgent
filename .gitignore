@@ -8,3 +8,4 @@ build/
 dist/
 .pytest_cache/
 .geopilot/
+/docs/测试API.txt

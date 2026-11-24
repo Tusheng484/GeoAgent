@@ -14,7 +14,7 @@ RIVER = "再排除距离河流100米以内的区域"
 class DialogueTests(TestCase):
     def test_browser_suggestions_produce_the_expected_offline_proposals(self):
         page = files("geopilot").joinpath("web_assets", "index.html").read_text(encoding="utf-8")
-        prompts = re.findall(r'\bdata-prompt="([^"]+)"', page)
+        prompts = re.findall(r'\bdata-suitability-prompt="([^"]+)"', page)
         expected = (TYPED_BASELINE, {"action": "apply", "river": 100}, {"action": "apply", "road": 800})
         self.assertEqual(len(prompts), len(expected))
         for prompt, proposal in zip(prompts, expected):

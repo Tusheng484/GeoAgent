@@ -1,17 +1,19 @@
-# GeoPilot 1.2
+# GeoPilot 1.3
 
-**浏览器入口**：解压 `dist/1.2.0/GeoPilot-Portable-1.2.0.zip` 后双击 `launch_agent.cmd`。在源码目录也可以直接运行启动器。参阅[浏览器使用和 AI 接入](docs/browser-agent-guide.md)。
+**浏览器入口**：解压 `dist/1.3.0/GeoPilot-Portable-1.3.0.zip` 后双击 `launch_agent.cmd`。在源码目录也可以直接运行启动器。参阅[浏览器使用和 AI 接入](docs/browser-agent-guide.md)。
 
 GeoPilot 在本机把结构化空间分析任务交给 QGIS/GDAL，保存可复现的运行清单，并在修订时复用已经校验且未失效的计算成果。
 
 | 任务 | 从哪里开始 | 交付成果 |
 | --- | --- | --- |
+| 工程图层体检 | 浏览器加载本地 QGIS 工程 | 图层类型、坐标系和数据源问题 |
+| 矢量与地形分析 | 浏览器对话 | 缓冲、裁剪、相交、差集、重投影、面积统计、DEM 坡度和运行清单 |
 | 多条件选址 | 浏览器、QGIS 侧栏或 CLI | 候选 GeoPackage、面积和要素校验、可追溯版本及 A/B 对比 |
-| 双期植被变化 | CLI，结果可在 QGIS 中打开 | 两期 NDVI、B−A 变化栅格、阈值分类、质量与面积统计 |
+| 单景 NDVI 与双期植被变化 | 浏览器「遥感影像」，双期亦可用 CLI | NDVI GeoTIFF、有效像元统计。双期另交付差值、变化分级和质量报告 |
 
 ## 安装与体验
 
-- 本地交付包见 `dist/1.2.0/`，包括浏览器便携 ZIP、Python wheel、QGIS 插件 ZIP 和 SHA-256 清单。
+- 本地交付包见 `dist/1.3.0/`，包括浏览器便携 ZIP、Python wheel、QGIS 插件 ZIP 和 SHA-256 清单。
 - [浏览器验收清单](docs/browser-agent-acceptance.md)
 - [北卡罗来纳开放数据验收](docs/open-data-validation.md)
 - [QGIS 侧栏与选址教程](docs/qgis-sidebar.md) · [选址示例生成](examples/suitability/README.md)
@@ -32,7 +34,7 @@ python -B -m unittest discover -s tests -v
 
 ```powershell
 New-Item -ItemType Directory -Force .\dist | Out-Null
-python -B scripts/build_release.py --output .\dist\1.2.0
+python -B scripts/build_release.py --output .\dist\1.3.0
 ```
 
 ## 工程结构
