@@ -14,7 +14,9 @@ from time import monotonic
 import unittest
 from unittest.mock import patch
 
+from geopilot.agent.dialogue import Dialogue
 from geopilot.agent.providers import ProviderConfigError, configure_api_model
+from geopilot.cli import main
 from geopilot.web import LocalAgent, MAX_MODEL_BODY, make_server
 
 
@@ -29,6 +31,33 @@ LAYERS = {
     "working_crs": "EPSG:32650",
     "suggestions": {},
 }
+
+
+class WebWorkspaceTests(unittest.TestCase):
+    def test_default_outputs_and_existing_model_location(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            launcher, home = root / "agent", root / "home"
+            launcher.mkdir()
+            home.mkdir()
+            custom = root / "custom-workspace"
+            with (
+                patch("geopilot.web.Path.cwd", return_value=launcher),
+                patch("geopilot.web.Path.home", return_value=home),
+                patch("geopilot.web.make_server") as server,
+                patch("builtins.print"),
+            ):
+                server.return_value.__enter__.return_value.serve_forever.side_effect = KeyboardInterrupt
+                for arguments, expected_workspace, expected_profile in (
+                    ([], launcher / "outputs", home / "gp-agent" / ".model-profile"),
+                    (["--workspace", str(custom)], custom, custom / ".model-profile"),
+                ):
+                    with self.subTest(arguments=arguments):
+                        self.assertEqual(main(["serve", *arguments]), 0)
+                        agent = server.call_args.args[1]
+                        self.assertEqual(agent.workspace, expected_workspace)
+                        self.assertTrue(agent.workspace.is_dir())
+                        self.assertEqual(agent._model_store.directory, expected_profile)
 
 
 class ModelSettingsTests(unittest.TestCase):
@@ -175,7 +204,9 @@ class ModelSettingsTests(unittest.TestCase):
         sid = created["session_id"]
         options = {"bindings": bindings, "dem_metres": True, "road_class_field": "class",
                    "primary_road_classes": ["primary"], "tolerance_m2": 0.01, "tolerance_source": "synthetic"}
-        initial = self.request("/message", {"session_id": sid, "text": INIT_TEXT, "options": options}, server=server)
+        api_text = "做一个选址分析：坡面倾斜角达到15度就剔除，主干道的直线搜索半径封顶500米，保留尚未建设的地块。"
+        self.assertIn("question", Dialogue().propose(api_text, has_baseline=False))
+        initial = self.request("/message", {"session_id": sid, "text": api_text, "options": options}, server=server)
         self.assertEqual(initial["state"], "preview")
         self.assertEqual({field: initial["plan"][field] for field in RESULT}, RESULT)
         session = service.session(sid)
@@ -189,11 +220,14 @@ class ModelSettingsTests(unittest.TestCase):
         self.assertNotIn("road", revision["plan"])
         self.assertFalse(session.jobs)
         self.assertEqual(len(self.upstream), 2)
-        for (path, auth, payload), text, baseline in zip(self.upstream, (INIT_TEXT, REVISION_TEXT), (False, True)):
+        for (path, auth, payload), text, baseline in zip(self.upstream, (api_text, REVISION_TEXT), (False, True)):
             self.assertEqual((path, auth), ("/v1/chat/completions", f"Bearer {KEY}"))
             self.assertEqual(payload["model"], "qwen-flash")
             self.assertEqual(json.loads(payload["messages"][1]["content"]),
                              {"has_baseline": baseline, "user_turns": [text]})
+        remote = self.request("/message", {"session_id": sid, "text": "比较两期 NDVI 变化"}, server=server)
+        self.assertEqual((remote["task"], remote["state"]), ("ndvi_change", "clarify"))
+        self.assertEqual(len(self.upstream), 2)
 
     def test_api_verification_script(self):
         script = Path(__file__).resolve().parents[1] / "scripts" / "verify_model_api.py"

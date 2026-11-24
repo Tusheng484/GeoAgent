@@ -10,6 +10,7 @@ import shutil
 from uuid import uuid4
 
 from geopilot.domain.workflow import InputRef, Node, Workflow
+from geopilot.domain.workflow_payload import workflow_record
 from geopilot.execution.cache import NodeCache, node_cache_key, sha256_file
 from geopilot.tools.processing import ProcessingBackend
 from geopilot.tools.registry import OPERATIONS, OUTPUT_SUFFIXES, output_kind, registry_version_for
@@ -133,7 +134,7 @@ def run_workflow(
             "registry_version": registry_versions[0] if len(registry_versions) == 1 else "mixed",
             "registry_versions": registry_versions,
             "environment": environment,
-            "working_crs": workflow.working_crs, "workflow_digest": _hash(asdict(workflow)),
+            "working_crs": workflow.working_crs, "workflow_digest": _hash(workflow_record(workflow)),
             "source_fingerprints": source_fingerprints, "nodes": [asdict(record) for record in records],
             "outputs": {name: asdict(artifact) for name, artifact in outputs.items()},
         }
@@ -150,6 +151,8 @@ def run_workflow(
             try:
                 path = check_source(dataset, source_root)
                 digest = sha256_file(path)
+                if dataset.expected_sha256 is not None and digest != dataset.expected_sha256:
+                    raise PreflightError("Source artifact has changed since preview; generate a new plan")
                 snapshot = run_dir / "inputs" / f"{index:02d}" / ("dataset" + path.suffix.lower())
                 snapshot.parent.mkdir(parents=True, exist_ok=False)
                 with path.open("rb") as source, snapshot.open("xb") as target:
@@ -164,6 +167,7 @@ def run_workflow(
             kinds[reference] = dataset.geometry
             dataset_metadata = asdict(dataset)
             dataset_metadata.pop("path")
+            dataset_metadata.pop("expected_sha256")  # Integrity assertion, not analytical metadata.
             fingerprints[reference] = _hash({"content": digest, "metadata": dataset_metadata})
             source_fingerprints[dataset.id] = {
                 "path": path, "snapshot_path": snapshot, "sha256": digest,

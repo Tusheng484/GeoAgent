@@ -66,6 +66,7 @@ def _suggest(rows):
         possible = {
             role for role, geometries in ROLE_GEOMETRIES.items()
             if row["geometry"] in geometries and names & _ALIASES[role]
+            and (role != "dem" or not row.get("dem_problem"))
         }
         if row["geometry"] == "line" and any(_name_key(field) in _ROAD_FIELDS for field in row["fields"]):
             possible.add("roads")
@@ -211,11 +212,12 @@ def _probe_vector(path, driver, table, backend, scratch):
     layer = layers[0]
     geom = layer.get("geometryFields", [])
     geometry = {
+        "point": "point", "multipoint": "point",
         "linestring": "line", "multilinestring": "line",
         "polygon": "polygon", "multipolygon": "polygon",
     }.get(geom[0].get("type", "").casefold()) if len(geom) == 1 else None
     if geometry is None:
-        raise SourceError("Only stored line or polygon geometries are supported")
+        raise SourceError("Only stored point, line or polygon geometries are supported")
     fields = [field["name"] for field in layer.get("fields", [])]
     return {
         "geometry": geometry, "fields": fields, "crs": _actual_crs(geom[0].get("coordinateSystem") or {}, backend, scratch)
@@ -224,21 +226,32 @@ def _probe_vector(path, driver, table, backend, scratch):
 
 def _probe_raster(path, backend, scratch):
     report = backend._json(backend._app("gdalinfo", [
-        "-json", "-if", "GTiff", "-nomd", "-noct", "-norat", "-nofl", str(path),
+        "-json", "-if", "GTiff", "-noct", "-norat", "-nofl", str(path),
     ], directory=scratch).stdout, "gdalinfo")
     bands, grid = report.get("bands", []), report.get("geoTransform", [])
-    if (len(bands) != 1 or len(grid) != 6 or not all(type(value) in (float, int) and isfinite(value) for value in grid)
-            or grid[1] <= 0 or grid[5] >= 0 or grid[2] or grid[4]):
-        raise SourceError("DEM must be a north-up georeferenced single-band raster")
+    if not bands:
+        raise SourceError("GeoTIFF has no readable bands")
+    north_up = (len(grid) == 6 and all(type(value) in (float, int) and isfinite(value) for value in grid)
+                and grid[1] > 0 and grid[5] < 0 and not grid[2] and not grid[4])
+    descriptions = [str(band.get("description", "")).strip().upper() for band in bands]
+    spectral = {name: descriptions.index(name) + 1 for name in ("B04", "B08", "SCL") if descriptions.count(name) == 1}
+    acquisition = report.get("metadata", {}).get("", {}).get("ACQUISITION_UTC", "")
+    date = acquisition[:10] if isinstance(acquisition, str) and re.match(r"\d{4}-\d{2}-\d{2}T", acquisition) else None
     band = bands[0]
     nodata = band.get("noDataValue")
-    if type(nodata) not in (int, float) or not isfinite(nodata):
-        raise SourceError("DEM needs a finite source NoData value")
-    if str(band.get("unit", "")).strip().casefold() not in {"", *_METRES}:
-        raise SourceError("Stored DEM elevation units must be metres")
-    if band.get("scale", 1) != 1 or band.get("offset", 0) != 0:
-        raise SourceError("DEM cannot use a vertical scale or offset")
-    return {"geometry": "raster", "nodata": nodata,
+    dem_problem = None
+    if len(bands) != 1 or not north_up or spectral:
+        dem_problem = "坡度需要北向、单波段高程栅格。"
+    elif type(nodata) not in (int, float) or not isfinite(nodata):
+        dem_problem = "高程栅格需要有限的源 NoData 值。"
+    elif str(band.get("unit", "")).strip().casefold() not in {"", *_METRES}:
+        dem_problem = "高程单位需要为米。"
+    elif band.get("scale", 1) != 1 or band.get("offset", 0) != 0:
+        dem_problem = "高程波段带有比例因子或偏移。"
+    return {"geometry": "raster", "nodata": nodata if dem_problem is None else None,
+            "band_count": len(bands), "size": tuple(report.get("size", ())),
+            "pixel_size": (grid[1], -grid[5]) if north_up else None,
+            "spectral_bands": spectral, "acquisition_date": date, "dem_problem": dem_problem,
             "crs": _actual_crs(report.get("coordinateSystem") or {}, backend, scratch)}
 
 
@@ -257,8 +270,6 @@ def _row(project, entry, backend, scratch, working_crs):
             len(entry.findall(path)) for path in ("vectorjoins/join", "expressionfields/field")
         ):
             raise SourceError("Save the visible data without filtered or virtual project fields")
-        if raster and any(len(tag) or tag.get("useSrcNoData") == "0" for tag in entry.findall(".//noDataList")):
-            raise SourceError("Export a DEM without QGIS-only NoData overrides")
         path, driver, table = _local_source(project, entry, provider)
         stamp = _snapshot(path, raster=raster)
         result["path"] = str(path)
@@ -266,8 +277,11 @@ def _row(project, entry, backend, scratch, working_crs):
         declared_crs = entry.findtext("srs/spatialrefsys/authid", "")
         if not _EPSG.fullmatch(declared_crs) or stored["crs"] != declared_crs:
             raise SourceError("Stored CRS conflicts with the saved QGIS layer CRS")
-        if raster and stored["crs"] != working_crs:
-            raise SourceError("Align the DEM to the project's projected working CRS before binding")
+        if raster and not stored["dem_problem"]:
+            if stored["crs"] != working_crs:
+                stored["dem_problem"] = "请将高程栅格对齐到工程工作坐标系。"
+            elif any(len(tag) or tag.get("useSrcNoData") == "0" for tag in entry.findall(".//noDataList")):
+                stored["dem_problem"] = "高程栅格含仅在 QGIS 项目中生效的 NoData 覆盖。"
         declared_geom = entry.get("geometry", "").casefold()
         if not raster and declared_geom and declared_geom != stored["geometry"]:
             raise SourceError("Stored geometry conflicts with the saved QGIS layer")
@@ -305,7 +319,7 @@ def _review(project_path, qgis_root):
     token = sha256(json.dumps([project_hash, project_stamp, rows, stamps], sort_keys=True,
                               ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()
     return {"project_path": str(project), "working_crs": working_crs, "layers": rows,
-            "suggestions": _suggest(rows), "review_token": token}, stamps, project_stamp
+            "suggestions": _suggest(rows), "review_token": token, "source_stamps": stamps}, stamps, project_stamp
 
 
 def inspect_source(project_path, qgis_root=None) -> dict:
@@ -326,7 +340,7 @@ def _choose(review, bindings):
     used = set()
     for role, layer_id in bindings.items():
         row = rows.get(layer_id)
-        if row is None or row["problem"] or not row["path"]:
+        if row is None or row["problem"] or not row["path"] or (role == "dem" and row.get("dem_problem")):
             raise SourceError(f"{role}: the selected layer is unavailable")
         if row["geometry"] not in ROLE_GEOMETRIES[role]:
             raise SourceError(f"{role}: select {' or '.join(ROLE_GEOMETRIES[role])} geometry")

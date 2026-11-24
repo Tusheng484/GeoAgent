@@ -159,15 +159,67 @@ class ModelPlanner:
             self._pending = []
             self._has_baseline = None
 
+    def _safe_prose(self, text: str) -> bool:
+        return not (_PATH_OR_URL.search(text) or _PRIVATE_TEXT.search(text) or
+                    any(secret in text for secret in self._forbidden) or
+                    any((ord(char) < 32 and char not in "\t\r\n") or 0xD800 <= ord(char) <= 0xDFFF
+                        for char in text))
+
+    def _check_turns(self, turns):
+        if not 1 <= len(turns) <= _MAX_TURNS:
+            raise ProviderError("方案需要 1–3 条当前任务指令")
+        for turn in turns:
+            if (type(turn) is not str or not turn.strip() or len(turn) > _MAX_TEXT
+                    or not self._safe_prose(re.sub(r"(?i)(?<![A-Z0-9])B04/B08(?![A-Z0-9])", "B04、B08", turn))):
+                raise ProviderError("请输入自然语言任务，不要粘贴路径、链接、密钥、源代码或数据")
+
+    def _tool_graph(self, system, request):
+        payload = json.dumps(request, ensure_ascii=False)
+        if len(payload.encode("utf-8")) > 24_000:
+            raise ProviderError("模型可用图层或对话信息过多，请使用更小的工程或开始新对话。")
+        with self._lock:
+            return _object(self._backend([
+                {"role": "system", "content": system},
+                {"role": "user", "content": payload},
+            ]), _MAX_RESULT)
+
+    def propose_vector(self, turns, inventory, sources, *, recent_result=None, active_task=None,
+                       correct_unknown_reference=False):
+        from geopilot.agent import vector_plan
+
+        self._check_turns(turns)
+        metadata = vector_plan.evidence(sources, self._safe_prose)
+        request = vector_plan.model_request(turns, inventory, metadata, vector_plan.reviewed_rasters(inventory),
+                                            self._safe_prose, recent_result, active_task)
+        if correct_unknown_reference:
+            request["correct_unknown_reference"] = True
+        result = self._tool_graph(vector_plan.SYSTEM, request)
+        for key in ("answer", "question"):
+            if key in result and (type(result[key]) is not str or not result[key].strip()
+                                  or len(result[key]) > 1400
+                                  or _PRIVATE_TEXT.search(result[key])
+                                  or any(secret in result[key] for secret in self._forbidden)
+                                  or any((ord(char) < 32 and char not in "\t\r\n") or 0xD800 <= ord(char) <= 0xDFFF
+                                         for char in result[key])):
+                raise ProviderError("模型没有返回可显示的 GIS 答复，请换一种说法重试。")
+        return result, {row["id"]: row["label"] for row in metadata}
+
+    def propose_sentinel(self, turns, assets, previous_graph=None, qa=None):
+        from geopilot.agent import sentinel_plan
+
+        self._check_turns(turns)
+        return self._tool_graph(sentinel_plan.SYSTEM, {
+            "user_turns": turns, "layers": sentinel_plan.evidence(assets, self._safe_prose),
+            "tools": sentinel_plan.TOOLS, "previous_graph": previous_graph,
+            "prior_aggregate_qa": qa,
+        })
+
     def propose(self, text: str, *, has_baseline: bool) -> dict:
         if type(has_baseline) is not bool:
             raise ProviderError("分析状态无效")
         if type(text) is not str or not text.strip() or len(text) > _MAX_TEXT:
             raise ProviderError(f"请输入 1–{_MAX_TEXT} 字的自然语言选址需求")
-        if (_PATH_OR_URL.search(text) or _PRIVATE_TEXT.search(text) or
-                any(secret in text for secret in self._forbidden) or
-                any((ord(char) < 32 and char not in "\t\r\n") or 0xD800 <= ord(char) <= 0xDFFF
-                    for char in text)):
+        if not self._safe_prose(text):
             raise ProviderError("请仅描述分析条件，不要粘贴路径、链接、密钥、源代码或数据")
         with self._lock:
             if self._has_baseline is not has_baseline:

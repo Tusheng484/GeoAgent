@@ -19,9 +19,9 @@ from geopilot.validation.preflight import check_source, validate_workflow
 TASKS = {
     "inventory": "工程图层体检",
     "buffer": "矢量缓冲",
-    "clip": "多边形裁剪",
-    "intersection": "多边形相交",
-    "difference": "多边形差集",
+    "clip": "矢量裁剪",
+    "intersection": "矢量相交",
+    "difference": "矢量差集",
     "summarize_area": "多边形面积统计",
     "reproject": "矢量重投影",
     "slope": "DEM 坡度",
@@ -32,7 +32,7 @@ REMOTE_TASKS = {"ndvi", "ndvi_change"}
 PATTERNS = {
     "inventory": r"体检|质检|图层(?:清单|检查)|检查.{0,6}(?:工程|图层)|\binventory\b",
     "buffer": r"缓冲|\bbuffer\b",
-    "clip": r"裁切|裁剪|\bclip\b",
+    "clip": r"裁切|裁剪|裁(?:到|至|在|入)|\bclip\b",
     "intersection": r"相交|交集|\bintersect(?:ion)?\b",
     "difference": r"差集|\bdifference\b",
     "summarize_area": r"(?:统计|汇总|计算).{0,8}面积|面积(?:统计|汇总)|\barea summary\b",
@@ -43,7 +43,7 @@ SUITABILITY = re.compile(
     r"选址|初选|候选(?:区|地块|范围)|排除已建|主要道路.{0,20}(?:以内|改为|改成|距离)|排除.{0,8}河流"
     r"|suitability|built[- ]up|existing development|(?:main|major|primary) roads?.{0,16}distance|(?:exclude|avoid).{0,60}rivers?"
 )
-GUIDE = "可以检查工程图层，做矢量缓冲、裁剪、相交、差集、面积统计与重投影，计算 DEM 坡度、做空间选址，或计算单景 NDVI 与双期变化。告诉我目标，例如「给道路做 300 米缓冲」或「比较两期影像的 NDVI 变化」。"
+GUIDE = "我是 GeoPilot，你的 GIS 分析助手。告诉我想解决的问题，我可以检查工程图层，并为缓冲、裁剪、叠加、面积统计、重投影、坡度、选址和 NDVI 分析准备本地 QGIS 方案。"
 VECTOR_STARTERS = (
     ("缓冲", "给道路做 300 米缓冲"),
     ("裁剪", "裁剪多边形"),
@@ -52,12 +52,23 @@ VECTOR_STARTERS = (
     ("面积统计", "统计多边形面积"),
     ("重投影", "将图层重投影到工程坐标系"),
 )
-REMOTE_STARTERS = (("单景 NDVI", "计算单景 NDVI"), ("双期变化", "比较双期 NDVI 变化"))
+REMOTE_STARTERS = (("单景 NDVI", "计算单景 NDVI"), ("双期变化", "比较双期 NDVI 变化"),
+                   ("Sentinel-2 地块覆盖", "比较两期 Sentinel-2 的 SCL 掩膜 NDVI，并统计地块共同覆盖率"))
 DISTANCE = r"([+-]?\d+(?:\.\d+)?)\s*(公里|千米|米|km\b|m\b)"
 EDIT_VALUE = r"(?:改[为成]|调整[为到]|设(?:置)?为|=|:)"
 THRESHOLD_LABEL = rf"阈值\s*(?:{EDIT_VALUE})?\s*"
 DECIMAL = r"([+-]?(?:\d+(?:\.\d+)?|\.\d+))"
 QUOTED_LAYER = r'[「“"]([^」”"]+)[」”"]'
+EXPLANATION = re.compile(
+    r"^(?:请\s*)?(?:什么是|为[什甚]么|怎么看待|如何理解|(?:帮我)?(?:解释|介绍|描述)(?:一下)?|"
+    r"(?:怎样|怎么|如何)(?:在\s*QGIS\s*中|用\s*QGIS)|(?:what (?:is|are)|why|explain)\b)"
+)
+
+
+def wants_explanation(prompt):
+    value = unicodedata.normalize("NFKC", prompt).strip().casefold()
+    return bool(EXPLANATION.search(value) or
+                re.search(r"(?:是什么|是什么意思|有什么用|有什么区别|怎么理解)[?？。]*$", value))
 
 
 def route(prompt):
@@ -134,6 +145,7 @@ class EngineeringDialogue:
             if len(matches) == 1 and (task or layer_reply):
                 rows = [row for row in inventory["layers"] if not row.get("problem") and row.get("path")
                         and row["geometry"] in OPERATIONS[self.kind].inputs["input"]
+                        and (self.kind != "slope" or not row.get("dem_problem"))
                         and unicodedata.normalize("NFKC", row["label"]).casefold() == matches[0]]
                 if len(rows) != 1:
                     self.values.pop("input", None)
@@ -189,6 +201,7 @@ class EngineeringDialogue:
                 {"value": row["id"], "label": row["label"], "source": Path(row["path"]).name}
                 for row in inventory["layers"] if not row.get("problem") and row.get("path")
                 and row["geometry"] in geometries
+                and (self.kind != "slope" or not row.get("dem_problem"))
             ]) for port, geometries in spec.inputs.items()]
             if self.kind == "buffer":
                 fields.append(_field("distance_m", "缓冲距离（米）", "number", min=0, max=100000, step="any"))
@@ -233,6 +246,8 @@ def plan_engineering(task, values, inventory):
         row = rows[values[port]]
         path = Path(row["path"]).resolve()
         raster = row["geometry"] == "raster"
+        if raster and row.get("dem_problem"):
+            raise ValueError(row["dem_problem"])
         datasets.append(Dataset(port, row["geometry"], inventory.get("review_token") or "project",
                                 path, row["crs"], fields=tuple(row.get("fields") or ()),
                                 vertical_unit="m" if raster else None, nodata=row.get("nodata")))

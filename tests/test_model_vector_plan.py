@@ -1,0 +1,245 @@
+"""Synthetic model tests; no calls to a real model service or private inputs."""
+import hashlib
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+from geopilot.agent import vector_plan
+from geopilot.agent.providers import ModelPlanner, ProviderError
+from geopilot.execution.scheduler import run_workflow
+from geopilot.web import LocalAgent
+
+
+COMPOUND = "给道路做 300 米缓冲，裁到研究区内，统计面积"
+
+
+def step(name, tool, **inputs):
+    return {"id": name, "operation": tool, "inputs": inputs,
+            "params": {"distance_m": 300} if tool == "buffer" else {}}
+
+
+def chain(roads="src_001", study="src_002"):
+    return {"steps": [step("area", "summarize_area", input="clipped"),
+                      step("clipped", "clip", input="zone", overlay=study),
+                      step("zone", "buffer", input=roads)],
+            "outputs": ["clipped", "area"]}
+
+
+class VectorModelTests(TestCase):
+    def setUp(self):
+        temp = self.enterContext(TemporaryDirectory())
+        self.root = Path(temp).resolve()
+        self.project = self.root / "synthetic.qgz"
+        self.project.touch()
+        self.model_requests = []
+        self.inventory = {
+            "working_crs": "EPSG:32650", "review_token": "local-review-only",
+            "suggestions": {"roads": "roads_long_id", "study_area": "study_long_id"},
+            "layers": [
+                self.layer("roads_long_id", "道路", "line", "internal-roads.geojson", "EPSG:4326"),
+                self.layer("study_long_id", "研究区", "polygon", "internal-area.gpkg"),
+                self.layer("built_long_id", "建成区域", "polygon", "internal-built.gpkg"),
+                self.layer("other_long_id", "fake-secret", "polygon", "internal-other.gpkg"),
+            ],
+        }
+        self.service = LocalAgent(self.root / "jobs", qgis_root=self.root)
+        self.addCleanup(self.service.close)
+        self.planner = ModelPlanner(self.backend, forbidden_text=("fake-secret",))
+        self.response = chain()
+        self.service.model = "cli"
+        self.enterContext(patch("geopilot.agent.providers.build_model_planner", return_value=self.planner))
+        self.enterContext(patch("geopilot.agent.project_source.inspect_source", return_value=self.inventory))
+        self.enterContext(patch("geopilot.web.ProcessingBackend.versions",
+                                return_value={"qgis_processing": "Synthetic QGIS"}))
+
+    def layer(self, name, label, geometry, filename, crs="EPSG:32650"):
+        path = self.root / filename
+        path.touch()
+        return {"id": name, "label": label, "geometry": geometry, "crs": crs,
+                "path": str(path), "fields": ["sensitive-attribute"], "problem": None}
+
+    def backend(self, messages):
+        self.model_requests.append(json.loads(messages[1]["content"]))
+        return json.dumps(self.response)
+
+    def start(self):
+        self.sid = self.service.create({"project": str(self.project)})["session_id"]
+
+    def message(self, prompt=COMPOUND):
+        return self.service.message({"session_id": self.sid, "text": prompt})
+
+    def test_model_graph_has_real_dependencies_and_only_metadata_leaves_the_local_host(self):
+        self.start()
+        first = self.message()
+        self.assertEqual(first["state"], "preview", first)
+        plan = first["plan"]
+        nodes = {node["id"]: node for node in plan["steps"]}
+        self.assertEqual([node["operation"] for node in plan["steps"]], ["reproject", "buffer", "clip", "summarize_area"])
+        self.assertTrue(nodes["prep_src_001"]["local_preparation"])
+        self.assertEqual(nodes["zone"]["inputs"], {"input": "prep_src_001"})
+        self.assertEqual(nodes["zone"]["params"], {"distance_m": 300})
+        self.assertEqual(nodes["clipped"]["inputs"], {"input": "zone", "overlay": "src_002"})
+        self.assertEqual(nodes["area"]["inputs"], {"input": "clipped"})
+        self.assertEqual([out["id"] for out in plan["outputs"]], ["clipped", "area"])
+        self.assertEqual([row["label"] for row in plan["evidence"]], ["道路", "研究区"])
+        request = self.model_requests[-1]
+        self.assertEqual(request["layers"][3]["label"], "src_004")
+        wire = json.dumps(request, ensure_ascii=False)
+        for secret in ("fake-secret", "local-review-only", "internal-roads.geojson", str(self.root),
+                       "roads_long_id", "sensitive-attribute"):
+            self.assertNotIn(secret, wire)
+        self.assertFalse((self.service.session(self.sid).workspace / "tasks").exists())
+        with self.assertRaisesRegex(ValueError, "明确确认"):
+            self.service.execute({"session_id": self.sid, "proposal_id": first["proposal_id"], "confirmation": False})
+        # The same prompt and same inputs can produce a different valid graph.
+        # This input guards against merely relabeling a fixed keyword template.
+        self.response["steps"][1]["operation"] = "intersection"
+        second = self.message()
+        self.assertEqual(second["plan"]["steps"][-2]["operation"], "intersection")
+        with self.assertRaisesRegex(ValueError, "过期"):
+            self.service.execute({"session_id": self.sid, "proposal_id": first["proposal_id"], "confirmation": True})
+        self.response = {"steps": [step("area", "summarize_area", input="src_003")], "outputs": ["area"]}
+        third = self.message("我想知道建成区域有多大")
+        self.assertEqual(self.model_requests[-1]["user_turns"][-1], "我想知道建成区域有多大")
+        self.assertEqual([node["operation"] for node in third["plan"]["steps"]], ["summarize_area"])
+        self.assertEqual(third["plan"]["evidence"][0]["id"], "src_003")
+
+    def test_dangling_type_cycles_extra_ports_arbitrary_options_and_orphans_do_not_execute(self):
+        self.start()
+        cases = []
+        for model_input in ("C:/outside.gpkg", "src_404", "area"):
+            proposal = chain()
+            proposal["steps"][1]["inputs"]["overlay"] = model_input
+            cases.append(proposal)
+        proposal = chain()
+        proposal["steps"][1]["inputs"]["overlay"] = "src_001"  # line instead of polygon
+        cases.append(proposal)
+        proposal = chain()
+        proposal["steps"][1]["params"]["output_path"] = "C:/output.gpkg"
+        cases.append(proposal)
+        proposal = chain()
+        proposal["steps"][1]["operation"] = "native:execute-shell"
+        cases.append(proposal)
+        proposal = chain()
+        proposal["steps"].append(step("unused", "buffer", input="src_001"))
+        cases.append(proposal)
+        proposal = chain()
+        proposal["steps"][1]["inputs"]["extra"] = "src_002"
+        cases.append(proposal)
+        proposal = chain()
+        proposal["steps"][2]["params"]["distance_m"] = True
+        cases.append(proposal)
+        for self.response in cases:
+            with self.subTest(plan=self.response):
+                result = self.message()
+                self.assertEqual(result["state"], "clarify", result)
+                self.assertNotIn("proposal_id", result)
+                self.assertIsNone(self.service.session(self.sid).proposal)
+        with self.assertRaises(ProviderError):
+            self.message("缓冲 C:/private/file.gpkg")
+        self.assertEqual(len(self.model_requests), len(cases) + 1)
+
+    def test_unknown_model_reference_is_repaired_once_against_reviewed_layers(self):
+        def backend(messages):
+            request = json.loads(messages[1]["content"])
+            self.model_requests.append(request)
+            return json.dumps(chain() if request.get("correct_unknown_reference") else chain("src_404"))
+
+        self.planner._backend = backend
+        self.start()
+        result = self.message()
+        self.assertEqual(result["state"], "preview", result)
+        self.assertEqual([row["id"] for row in result["plan"]["evidence"]], ["src_001", "src_002"])
+        self.assertEqual(len(self.model_requests), 2)
+        self.assertFalse(self.service.session(self.sid).jobs)
+
+    def test_needs_a_specific_id_for_duplicate_names_and_supports_a_followup(self):
+        self.inventory["layers"].append(self.layer("similar", "道路", "line", "other-roads.gpkg"))
+        self.start()
+        first = self.message()
+        self.assertEqual(first["state"], "clarify", first)
+        self.assertIn("同名", first["message"])
+        self.assertEqual([row["id"] for row in first["candidates"] if row["label"] == "道路"],
+                         ["src_001", "src_005"])
+        self.response = chain("src_005")
+        second = self.message("用 src_005")
+        self.assertEqual(second["state"], "preview", second)
+        self.assertEqual(self.model_requests[-1]["user_turns"], [COMPOUND, "用 src_005"])
+        self.assertEqual(second["plan"]["evidence"][0]["id"], "src_002")
+        self.assertEqual(second["plan"]["evidence"][1]["id"], "src_005")
+
+    def test_scheduler_rejects_bytes_changed_after_ordinary_input_preview(self):
+        self.start()
+        preview = self.message()
+        session = self.service.session(self.sid)
+        pinned = {d.id: d.expected_sha256 for d in session.proposal["workflow"].datasets}
+        self.assertEqual(pinned, {row["id"]: row["sha256"] for row in preview["plan"]["evidence"]})
+        (self.root / "internal-roads.geojson").write_bytes(b"edited")
+        backend = self.enterContext(patch("geopilot.web.ProcessingBackend")).return_value
+        backend.versions.return_value = {}
+        run = run_workflow(session.proposal["workflow"], self.root / "isolated", backend=backend)
+        self.assertEqual(run.status, "failed", run)
+        self.assertIn("artifact has changed", run.error)
+        backend.execute.assert_not_called()
+
+    def test_project_questions_reach_model_without_opening_a_workflow(self):
+        self.inventory["layers"].append({**self.layer("scene", "春季影像", "raster", "private.tif"),
+                                         "band_count": 2, "size": (100, 120), "pixel_size": (10, 10),
+                                         "spectral_bands": {"B04": 1, "B08": 2},
+                                         "dem_problem": "Not a DEM"})
+        self.start()
+        self.response = {"answer": "工程含线、面和双波段影像，可以分析道路覆盖和植被指数。"}
+        first = self.message("描述一下这个数据的特征")
+        self.assertEqual((first["state"], first["message"]), ("guide", self.response["answer"]))
+        reply = self.message("这两种波段有什么用？")
+        self.assertEqual(reply["state"], "guide")
+        request = self.model_requests[-1]
+        self.assertEqual(len(request["user_turns"]), 2)
+        self.assertEqual(request["rasters"][0]["spectral_bands"], {"B04": 1, "B08": 2})
+        self.assertNotIn("private.tif", json.dumps(request))
+        self.assertIsNone(self.service.session(self.sid).proposal)
+        self.message("什么是 Sentinel-2 的 SCL？")
+        self.assertEqual(self.model_requests[-1]["user_turns"][-1], "什么是 Sentinel-2 的 SCL？")
+
+    def test_line_clip_preserves_input_geometry(self):
+        self.start()
+        self.response = {"steps": [step("inside", "clip", input="src_001", overlay="src_002")],
+                         "outputs": ["inside"]}
+        preview = self.message("仅保留研究区内的道路")
+        self.assertEqual(preview["state"], "preview", preview)
+        self.assertEqual(preview["plan"]["outputs"][0]["kind"], "line")
+
+    def test_saved_or_startup_model_can_answer_before_project_is_loaded(self):
+        self.sid = self.service.create({"standalone": True, "model": "startup"})["session_id"]
+        self.response = {"answer": "经纬度是角度。可选用适合研究区域的等面积投影。"}
+        result = self.message("为什么不能在 EPSG:4326 直接计算平方米？")
+        self.assertEqual(result["message"], self.response["answer"])
+        self.response = {"task": "project"}
+        self.assertEqual(self.message("保留边界内的道路")["action"], "project")
+
+    def test_refuses_prior_artifacts_without_user_reference_or_if_content_changed(self):
+        self.start()
+        prior = self.root / "published.gpkg"
+        prior.write_bytes(b"verified original")
+        digest = hashlib.sha256(prior.read_bytes()).hexdigest()
+        session = self.service.session(self.sid)
+        session.vector_artifacts = {
+            "prev_001": vector_plan.Source("prev_001", "上次裁剪", "polygon", "EPSG:32650",
+                                           prior, digest, expected_sha256=digest),
+        }
+        self.response = {"steps": [step("report", "summarize_area", input="prev_001")], "outputs": ["report"]}
+        denied = self.message("统计建成区域面积")
+        self.assertEqual(denied["state"], "clarify", denied)
+        self.assertNotIn("prev_001", json.dumps(self.model_requests[-1]))
+        ready = self.message("统计上次结果的面积")
+        self.assertEqual(ready["state"], "preview", ready)
+        self.assertEqual(ready["plan"]["evidence"][0]["origin"], "上次成果")
+        prior.write_bytes(b"tampered")
+        backend = self.enterContext(patch("geopilot.web.ProcessingBackend")).return_value
+        backend.versions.return_value = {}
+        run = run_workflow(session.proposal["workflow"], self.root / "isolated", backend=backend)
+        self.assertEqual(run.status, "failed", run)
+        self.assertIn("artifact has changed", run.error)
+        backend.execute.assert_not_called()

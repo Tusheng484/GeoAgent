@@ -160,7 +160,7 @@ class ProcessingBackend:
         layer = layers[0]
         fields = layer.get("geometryFields", [])
         name = fields[0].get("type", "").lower() if len(fields) == 1 else ""
-        vocabulary = {"line": "linestring", "polygon": "polygon"}
+        vocabulary = {"point": "point", "line": "linestring", "polygon": "polygon"}
         if vocabulary[dataset.geometry] not in name:
             raise ProcessingError(f"Geometry mismatch: expected {dataset.geometry}, found {name or 'unknown'}")
         if not set(dataset.fields) <= {field.get("name") for field in layer.get("fields", [])}:

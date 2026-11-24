@@ -32,6 +32,8 @@ flowchart TD
 
 运行时与 QGIS Desktop 使用独立 Python 环境。桌面项目读取和成果加载走 MCP，GIS 批处理走 `qgis_process`。QGIS 插件操作 `QgsProject` 和图层对象时切回主线程。独立 Python 的 CLI 保持可用，便于重放、测试和故障定位。运行时采用普通 Python 编排起步，保留适配 LangGraph 检查点与人工确认的边界，在 M2 依据恢复需求验证后决定是否引入。模型通过 OpenAI-compatible 接口提交结构化意图，算法实现由已注册工具提供。
 
+浏览器工作台由 `geopilot.web` 提供回环 HTTP 会话、方案预览和异步作业接口。操作经人工确认后进入同一工作流检查和 QGIS 调度。Sentinel-2 地块任务由 QGIS 安装内的 GDAL 分窗执行。模型问答与分析响应见[浏览器模型与 QGIS 工具架构](model-tool-composition.md)。
+
 ## 工作流与修订契约
 
 | 类型 | 当前字段 | 后续要求 |

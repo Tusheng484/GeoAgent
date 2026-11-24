@@ -85,16 +85,186 @@ class BrowserAgentAcceptance(TestCase):
         self.assertEqual(code, status, data)
         return data
 
-    def _wait_for_job(self, sid, jid):
+    def _wait_for_job(self, sid, jid, *, expected="succeeded"):
         query = urlencode({"session_id": sid, "job_id": jid})
         end = monotonic() + 240
         while monotonic() < end:
             row = self._get_json(f"/api/v1/job?{query}")
             if row["state"] != "running":
-                self.assertEqual(row["state"], "succeeded", row.get("message"))
-                return row["result"]
+                self.assertEqual(row["state"], expected, row.get("message"))
+                return row["result"] if expected == "succeeded" else row
             sleep(0.25)
         self.fail("GeoPilot did not finish the local job")
+
+    def test_mocked_model_composes_a_real_qgis_chain_and_reuses_prior_geometry(self):
+        from geopilot.agent.providers import ModelPlanner, OpenAIModelBackend, configure_api_model
+        from tests.test_model_vector_plan import COMPOUND, chain, step
+
+        requests = []
+
+        def model(config, body):
+            self.assertEqual(config.endpoint, "http://127.0.0.1:1/v1/chat/completions")
+            wire = json.loads(body)
+            self.assertEqual(wire["response_format"], {"type": "json_object"})
+            self.assertEqual(wire["model"], "synthetic-planner")
+            request = json.loads(wire["messages"][1]["content"])
+            requests.append(request)
+            handles = {layer["label"]: layer["id"] for layer in request["layers"]}
+            if request["user_turns"][-1] == COMPOUND:
+                graph = chain(handles["roads"], handles["study_area"])
+            else:
+                self.assertTrue(any(row.get("previous_result") for row in request["layers"]))
+                graph = {"steps": [step("reuse_area", "summarize_area", input="prev_001")],
+                         "outputs": ["reuse_area"]}
+            return json.dumps({"choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant", "content": json.dumps(graph),
+            }}]}).encode("utf-8")
+
+        self.service.model = "api"
+        config = configure_api_model("http://127.0.0.1:1/v1", "synthetic-planner", "")
+        planner = ModelPlanner(OpenAIModelBackend(config, transport=model))
+        with patch("geopilot.agent.providers.build_model_planner", return_value=planner):
+            sid = self._post("session", {"demo": True})["session_id"]
+        session = self.service.session(sid)
+        original = {p: _sha(p) for p in session.project.parent.iterdir() if p.is_file()}
+        preview = self._post("message", {"session_id": sid, "text": COMPOUND})
+        self.assertEqual(preview["state"], "preview", preview)
+        self.assertFalse((session.workspace / "tasks").exists())
+        self.assertEqual([row["operation"] for row in preview["plan"]["steps"] if not row["local_preparation"]],
+                         ["buffer", "clip", "summarize_area"])
+        self.assertEqual({row["label"] for row in preview["plan"]["evidence"]}, {"roads", "study_area"})
+        self.assertEqual([row["id"] for row in preview["plan"]["outputs"]], ["clipped", "area"])
+        self.assertNotIn("roads.geojson", json.dumps(requests[0]))
+        self.assertNotIn("prev_001", json.dumps(requests[0]))
+        body = {"session_id": sid, "proposal_id": preview["proposal_id"], "confirmation": True}
+        self._post("execute", {**body, "confirmation": False}, status=400)
+        task = self._post("execute", body)
+        self._post("execute", body, status=400)
+        result = self._wait_for_job(sid, task["job_id"])
+        # Synthetic roads cover x=500300..501450 after dissolve; clip to
+        # x=500000..501200 across a 1000 m high study area -> 900,000 m².
+        self.assertAlmostEqual(result["metrics"]["area · 面积（m²）"], 900_000, places=4)
+        paths = {row.get("step_id", row["label"]): Path(row["path"]) for row in result["artifacts"]}
+        self.assertTrue(paths["clipped"].is_file())
+        self.assertEqual(paths["clipped"].suffix, ".gpkg")
+        confirmed = json.loads(paths["已确认方案与输入证据"].read_text(encoding="utf-8"))
+        self.assertEqual(confirmed["steps"], preview["plan"]["steps"])
+        self.assertEqual(confirmed["evidence"], preview["plan"]["evidence"])
+        manifest = json.loads(paths["运行清单"].read_text(encoding="utf-8"))
+        self.assertEqual([row["status"] for row in manifest["nodes"]], ["succeeded"] * 5)
+        self.assertEqual(original, {p: _sha(p) for p in original})
+
+        another = self._post("message", {"session_id": sid, "text": "统计上次裁剪结果的面积"})
+        self.assertEqual(another["state"], "preview", another)
+        self.assertEqual(another["plan"]["evidence"][0]["id"], "prev_001")
+        result2 = self._wait_for_job(sid, self._post("execute", {
+            "session_id": sid, "proposal_id": another["proposal_id"], "confirmation": True,
+        })["job_id"])
+        self.assertAlmostEqual(result2["metrics"]["reuse_area · 面积（m²）"], 900_000, places=4)
+        self.assertEqual(_sha(paths["clipped"]), next(row["sha256"] for row in result["artifacts"]
+                                                      if row.get("step_id") == "clipped"))
+
+        replay = self._post("message", {"session_id": sid, "text": COMPOUND})
+        replayed = self._wait_for_job(sid, self._post("execute", {
+            "session_id": sid, "proposal_id": replay["proposal_id"], "confirmation": True,
+        })["job_id"])
+        self.assertEqual(replayed["reused"], 5)
+        self.assertNotEqual(replayed["artifacts"][0]["path"], str(paths["clipped"]))
+
+        stale = self._post("message", {"session_id": sid, "text": COMPOUND})
+        road = session.project.parent / "roads.geojson"
+        road.write_bytes(road.read_bytes() + b"\n")
+        failed = self._wait_for_job(sid, self._post("execute", {
+            "session_id": sid, "proposal_id": stale["proposal_id"], "confirmation": True,
+        })["job_id"], expected="failed")
+        self.assertIn("已变更", failed["message"])
+        self.assertEqual(len(list((session.workspace / "tasks" / "runs").iterdir())), 3)
+
+    def test_model_sentinel_parcels_real_qgis_stale_gate_and_cutoff_reuse(self):
+        import csv
+        import subprocess
+        import sys
+        from geopilot.agent.providers import ModelPlanner
+        from tests.test_model_sentinel_plan import PROMPT, graph
+
+        fixture = self.root / "sentinel-sample"
+        generator = GENERATOR.with_name("demo_sentinel_parcels.py")
+        generated = subprocess.run([sys.executable, "-B", str(generator), str(fixture),
+                                    "--qgis-root", str(self.qgis)], capture_output=True, encoding="utf-8",
+                                   errors="replace", check=False, timeout=120)
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        source_files = {path: _sha(path) for path in fixture.iterdir() if path.is_file()}
+        requests = []
+
+        def model(messages):
+            request = json.loads(messages[1]["content"])
+            requests.append(request)
+            if request.get("recent_result"):
+                return json.dumps({"answer": "覆盖率以共同有效像元为分子。"})
+            cutoff = 0.50 if request["user_turns"][-1].startswith("把") else 0.70
+            return json.dumps(graph(request["layers"], cutoff=cutoff))
+
+        self.service.model = "api"
+        with patch("geopilot.agent.providers.build_model_planner", return_value=ModelPlanner(model)):
+            sid = self._post("session", {"project": str(fixture / "project.qgs"), "model": "startup"})["session_id"]
+        session = self.service.session(sid)
+        body = {"session_id": sid, "text": PROMPT}
+        preview = self._post("message", body)
+        self.assertEqual(preview["state"], "preview", preview)
+        self.assertEqual([step["id"] for step in preview["plan"]["steps"]], ["early", "late", "change", "parcel"])
+        self.assertIn("同一 GDAL", preview["plan"]["details"]["执行边界"])
+        self.assertFalse((session.workspace / "sentinel-runs").exists())
+        self.assertEqual(len(preview["plan"]["evidence"]), 6)
+        for leak in ("scene_a.tif", "study_area.gpkg", "synthetic_early", "affine", "source_sha256"):
+            self.assertNotIn(leak, json.dumps(requests[0]))
+        execute = {"session_id": sid, "proposal_id": preview["proposal_id"], "confirmation": True}
+        self._post("execute", {**execute, "confirmation": False}, status=400)
+        job = self._post("execute", execute)
+        self._post("execute", execute, status=400)
+        result = self._wait_for_job(sid, job["job_id"])
+        analysis = result["parcel_analysis"]
+        self.assertEqual(result["metrics"]["低覆盖地块 / 可评估地块"], "1 / 2")
+        self.assertEqual(result["metrics"]["无格网支持地块"], 0)
+        self.assertEqual((analysis["aoi"]["joint_valid"], analysis["aoi"]["unknown"], analysis["outside_aoi"]), (9, 3, 4))
+        self.assertEqual(analysis["aoi"]["class_counts"], {"decrease": 1, "stable": 5, "increase": 3})
+        self.assertAlmostEqual(analysis["aoi"]["mean_delta"], 1/12)
+        north, south = analysis["parcels"]
+        self.assertEqual((north["id"], north["coverage"], north["low_coverage"], north["mean_delta"]), ("N", 0.50, True, 0))
+        self.assertEqual((south["id"], south["coverage"], south["low_coverage"], south["mean_delta"]), ("S", 1.00, False, 0.125))
+        files = {item["label"]: Path(item["path"]) for item in result["artifacts"]}
+        self.assertTrue(all(path.is_file() for path in files.values()))
+        with files["地块覆盖 CSV"].open(encoding="utf-8-sig", newline="") as stream:
+            self.assertEqual([row["parcel_id"] for row in csv.DictReader(stream)], ["N", "S"])
+        first_delta = _sha(files["NDVI 差值 GeoTIFF"])
+        self.assertEqual(source_files, {path: _sha(path) for path in source_files})
+
+        answer = self._post("message", {"session_id": sid, "text": "解释一下刚才的结果"})
+        self.assertEqual(answer["state"], "guide")
+        recent = requests[-1]["recent_result"]
+        self.assertEqual(recent["parcel_coverage"], {"total": 2, "assessed": 2, "below_cutoff": 1, "no_grid": 0})
+        self.assertEqual(recent["pixel_classes"], {"increase": 3, "stable": 5, "decrease": 1})
+
+        revise = self._post("message", {"session_id": sid, "text": "把低覆盖率改为 50%"})
+        self.assertEqual(revise["state"], "preview", revise)
+        self.assertIn("沿用", revise["plan"]["details"]["执行边界"])
+        self.assertEqual(requests[-1]["prior_aggregate_qa"]["joint_valid"], 9)
+        self.assertNotIn("parcels", requests[-1]["prior_aggregate_qa"])
+        self.assertEqual(requests[-1]["previous_graph"]["outputs"], ["change", "parcel"])
+        revised = self._wait_for_job(sid, self._post("execute", {
+            "session_id": sid, "proposal_id": revise["proposal_id"], "confirmation": True,
+        })["job_id"])
+        self.assertIs(revised["parcel_analysis"]["cutoff_reused"], True)
+        self.assertIs(revised["parcel_analysis"]["parcels"][0]["low_coverage"], False)
+        self.assertEqual(_sha(Path(revised["artifacts"][0]["path"])), first_delta)
+
+        stale = self._post("message", body)
+        changed = fixture / "scene_a.tif"
+        changed.write_bytes(changed.read_bytes() + b"\n")
+        failed = self._wait_for_job(sid, self._post("execute", {
+            "session_id": sid, "proposal_id": stale["proposal_id"], "confirmation": True,
+        })["job_id"], expected="failed")
+        self.assertIn("changed after review", failed["message"])
+        self.assertEqual(len(list((session.workspace / "sentinel-runs").iterdir())), 2)
 
     def test_preview_and_run_ndvi_demo_without_a_project(self):
         sid = self._post("session", {"standalone": True})["session_id"]

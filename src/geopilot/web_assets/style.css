@@ -277,3 +277,7 @@ summary { color: var(--green); font-size: 12px; font-weight: 750; }
   .starter span { display: none; }
   .welcome-mark { width: 47px; height: 47px; margin-bottom: 13px; }
 }
+
+.parcel-coverage-list { padding-left: 0; list-style: none; }
+.parcel-coverage-list li { display: grid; gap: 0.25rem; margin: 0.65rem 0; }
+.parcel-coverage-list progress { width: 100%; }

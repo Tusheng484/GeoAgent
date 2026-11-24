@@ -6,6 +6,7 @@ __pycache__/
 .env.local
 build/
 dist/
+/outputs/
 .pytest_cache/
 .geopilot/
-/docs/测试API.txt
+/docs/测试API*.txt

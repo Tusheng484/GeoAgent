@@ -1,8 +1,8 @@
 # GeoPilot 1.3
 
-**浏览器入口**：解压 `dist/1.3.0/GeoPilot-Portable-1.3.0.zip` 后双击 `launch_agent.cmd`。在源码目录也可以直接运行启动器。参阅[浏览器使用和 AI 接入](docs/browser-agent-guide.md)。
+在源码目录运行 `launch_agent.cmd` 体验当前浏览器工作台。1.3.0 便携包对应发布基线。参阅[浏览器使用和 AI 接入](docs/browser-agent-guide.md)。
 
-GeoPilot 在本机把结构化空间分析任务交给 QGIS/GDAL，保存可复现的运行清单，并在修订时复用已经校验且未失效的计算成果。
+GeoPilot 是 GIS 分析助手。它能解释当前工程的图层、分析方法和已有成果，并把自然语言任务转成可核对的方案。用户确认后，QGIS/GDAL 在本机解算并保存运行记录。
 
 | 任务 | 从哪里开始 | 交付成果 |
 | --- | --- | --- |
@@ -10,11 +10,14 @@ GeoPilot 在本机把结构化空间分析任务交给 QGIS/GDAL，保存可复�
 | 矢量与地形分析 | 浏览器对话 | 缓冲、裁剪、相交、差集、重投影、面积统计、DEM 坡度和运行清单 |
 | 多条件选址 | 浏览器、QGIS 侧栏或 CLI | 候选 GeoPackage、面积和要素校验、可追溯版本及 A/B 对比 |
 | 单景 NDVI 与双期植被变化 | 浏览器「遥感影像」，双期亦可用 CLI | NDVI GeoTIFF、有效像元统计。双期另交付差值、变化分级和质量报告 |
+| Sentinel-2 地块分析 | 加载工程并选择分析模型 | SCL 掩膜后的双期 NDVI 差值、地块覆盖与均值、确认记录 |
 
 ## 安装与体验
 
 - 本地交付包见 `dist/1.3.0/`，包括浏览器便携 ZIP、Python wheel、QGIS 插件 ZIP 和 SHA-256 清单。
 - [浏览器验收清单](docs/browser-agent-acceptance.md)
+- [真实数据与真实 API 测试指南](docs/real-data-api-testing.md)
+- [浏览器模型与 QGIS 工具架构](docs/model-tool-composition.md)
 - [北卡罗来纳开放数据验收](docs/open-data-validation.md)
 - [QGIS 侧栏与选址教程](docs/qgis-sidebar.md) · [选址示例生成](examples/suitability/README.md)
 - [遥感 NDVI：输入、离线示例与结果解释](docs/remote-sensing.md)

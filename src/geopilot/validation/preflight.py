@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 
 from geopilot.domain.workflow import Dataset, InputRef, Node, Workflow
-from geopilot.tools.registry import OPERATIONS, REMOTE_SENSING_OPERATIONS, SPECTRAL_ROLES, finite, output_kind
+from geopilot.tools.registry import OPERATIONS, REMOTE_SENSING_OPERATIONS, SPECTRAL_ROLES, VECTOR, finite, output_kind
 
 VECTOR_EXTENSIONS = frozenset({".geojson", ".gpkg"})
 RASTER_EXTENSIONS = frozenset({".tif", ".tiff"})
@@ -31,6 +31,9 @@ def valid_node_id(identifier: str) -> bool:
 def check_source(dataset: Dataset, source_root: Path) -> Path:
     if not isinstance(source_root, Path) or not source_root.is_absolute():
         raise PreflightError("Source root must be an absolute local directory")
+    if dataset.expected_sha256 is not None and (type(dataset.expected_sha256) is not str or
+            not re.fullmatch(r"[a-f0-9]{64}", dataset.expected_sha256)):
+        raise PreflightError(f"{dataset.id}: invalid expected source fingerprint")
     path = dataset.path
     if not isinstance(path, Path) or not path.is_absolute() or path.drive.startswith("\\\\"):
         raise PreflightError(f"{dataset.id}: expected an absolute local dataset path under the source root")
@@ -111,7 +114,7 @@ def validate_workflow(workflow: Workflow) -> tuple[Node, ...]:
     for dataset in workflow.datasets:
         if not metric_crs_syntax(dataset.crs):
             raise PreflightError(f"{dataset.id}: source CRS is missing or invalid")
-        if dataset.geometry not in {"polygon", "line", "raster"}:
+        if dataset.geometry not in VECTOR | {"raster"}:
             raise PreflightError(f"{dataset.id}: unsupported dataset geometry")
         if dataset.role in SPECTRAL_ROLES:
             if dataset.geometry != "raster" or dataset.crs != workflow.working_crs:

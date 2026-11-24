@@ -58,8 +58,8 @@ class Operation:
 POLYGON = frozenset({"polygon"})
 LINE = frozenset({"line"})
 RASTER = frozenset({"raster"})
-VECTOR = LINE | POLYGON
-OVERLAYS = {"input": POLYGON, "overlay": POLYGON}
+VECTOR = LINE | POLYGON | {"point"}
+OVERLAYS = {"input": VECTOR, "overlay": POLYGON}
 OPERATIONS = MappingProxyType({
     "reproject": Operation({"input": VECTOR}, "inherit", {"target_crs": lambda x: type(x) is str},
                            ("native:reprojectlayer",)),
@@ -74,9 +74,9 @@ OPERATIONS = MappingProxyType({
                                         ("native:reclassifybytable", "native:reclassifybytable", "native:rasterbooleanand",
                                          "native:pixelstopolygons", "native:dissolve", "gdal:raster_polygonize",
                                          "native:fixgeometries")),
-    "intersection": Operation(OVERLAYS, "polygon", {}, ("native:intersection",)),
-    "clip": Operation(OVERLAYS, "polygon", {}, ("native:clip",)),
-    "difference": Operation(OVERLAYS, "polygon", {}, ("native:difference",)),
+    "intersection": Operation(OVERLAYS, "inherit", {}, ("native:intersection",)),
+    "clip": Operation(OVERLAYS, "inherit", {}, ("native:clip",)),
+    "difference": Operation(OVERLAYS, "inherit", {}, ("native:difference",)),
     "validate_suitability": Operation(
         {port: POLYGON for port in ("candidate", "study_area", "roads", "slope_mask", "built_up",
                                     "river_exclusion", "base")},
@@ -96,7 +96,7 @@ OPERATIONS = MappingProxyType({
     ),
 })
 ALGORITHMS = frozenset(algorithm for operation in OPERATIONS.values() for algorithm in operation.algorithms)
-OUTPUT_SUFFIXES = MappingProxyType({"line": ".gpkg", "polygon": ".gpkg", "raster": ".tif", "json": ".json"})
+OUTPUT_SUFFIXES = MappingProxyType({"point": ".gpkg", "line": ".gpkg", "polygon": ".gpkg", "raster": ".tif", "json": ".json"})
 
 
 def output_kind(node, kinds: Mapping) -> str:

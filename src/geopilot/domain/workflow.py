@@ -7,7 +7,7 @@ from typing import Literal
 @dataclass(frozen=True)
 class Dataset:
     id: str
-    geometry: Literal["line", "polygon", "raster"]
+    geometry: Literal["point", "line", "polygon", "raster"]
     version: str
     path: Path | None = None
     crs: str | None = None
@@ -15,6 +15,7 @@ class Dataset:
     fields: tuple[str, ...] = ()
     vertical_unit: str | None = None
     nodata: int | float | None = None
+    expected_sha256: str | None = None
 
 
 @dataclass(frozen=True)

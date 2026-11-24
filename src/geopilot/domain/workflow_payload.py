@@ -11,9 +11,17 @@ from geopilot.domain.workflow import Dataset, InputRef, Node, Workflow
 SCHEMA_VERSION = 1
 
 
+def workflow_record(workflow: Workflow) -> dict:
+    data = asdict(workflow)
+    for dataset in data["datasets"]:
+        if dataset["expected_sha256"] is None:
+            del dataset["expected_sha256"]
+    return data
+
+
 def workflow_payload(workflow: Workflow) -> dict:
     return json.loads(json.dumps(
-        {"schema_version": SCHEMA_VERSION, **asdict(workflow)}, default=str, allow_nan=False,
+        {"schema_version": SCHEMA_VERSION, **workflow_record(workflow)}, default=str, allow_nan=False,
     ))
 
 

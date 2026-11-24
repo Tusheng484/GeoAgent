@@ -133,7 +133,7 @@ async function connect() {
     }
     state.rememberAvailable = data.remember_available === true;
     setSaved(data.saved_api);
-    $("model-mode").value = state.saved ? "saved" : "rules";
+    $("model-mode").value = state.saved ? "saved" : state.startupModel === "rules" ? "rules" : "startup";
     applyModelMode();
     await newChat();
   } catch (error) {
@@ -182,11 +182,11 @@ function applyModelMode() {
   $("saved-model").hidden = selected !== "saved" || !state.saved;
   toggleForget(false, false);
   if (selected === "saved") {
-    modelStatus("使用 Windows 加密保存的密钥；选址指令将发送给此模型。");
+    modelStatus("使用 Windows 加密保存的密钥。选址与多步分析任务文字会发给此模型，多步分析还会提供有限的图层元数据。");
   } else if (selected === "startup") {
     modelStatus(state.startupModel === "cli" ?
       "选址指令会交给启动时配置的 CLI；是否联网由该工具决定。" :
-      "选址指令会发给启动时配置的 API 模型。");
+      "选址与多步分析任务会发给启动时配置的 API 模型，多步分析还会提供有限的图层元数据。");
   } else if (selected === "api") {
     modelStatus("测试通过后才能为新会话加载工程。");
   } else {
@@ -332,7 +332,9 @@ function renderLayers(data) {
     const line = make("span", "layer-name");
     line.append(make("i", "layer-dot" + (layer.problem ? " problem" : "")), document.createTextNode(text(layer.label || layer.name || layer.id) || "未命名图层"));
     row.append(line);
-    const details = [text(layer.source_name), text(layer.geometry), text(layer.crs), text(layer.problem)].filter(Boolean);
+    const details = [text(layer.source_name), text(layer.geometry), text(layer.crs), text(layer.vector_id),
+      layer.band_count ? layer.band_count + " 波段" : "", Object.keys(layer.spectral_bands || {}).join(" / "),
+      text(layer.acquisition_date), text(layer.problem)].filter(Boolean);
     if (details.length) row.append(make("span", "caption layer-details", details.join(" · ")));
     list.append(row);
   }
@@ -369,10 +371,11 @@ function renderBindings(data) {
     const select = addField("binding-" + role, caption, "select");
     addOption(select, "", "未绑定");
     const compatible = { study_area: /polygon|面/i, built_up: /polygon|面/i, rivers: /line|polygon|线|面/i, roads: /line|线/i, dem: /raster|栅格/i }[role];
-    const available = layers.filter((layer) => typeof layer.id === "string" && !layer.problem);
+    const available = layers.filter((layer) => typeof layer.id === "string" && !layer.problem
+      && (role !== "dem" || !layer.dem_problem));
     const candidates = available.filter((layer) => compatible.test(text(layer.geometry)));
     const bound = typeof bindings[role] === "string" ? bindings[role] : bindings[role]?.id;
-    for (const layer of candidates.length ? available.filter((item) => candidates.includes(item) || item.id === bound) : available) {
+    for (const layer of candidates) {
       const base = text(layer.label || layer.name || layer.id);
       const duplicate = available.filter((item) => text(item.label || item.name || item.id) === base).length > 1;
       const source = text(layer.source_name);
@@ -459,16 +462,18 @@ async function newChat() {
   if (!state.token || state.busy || state.job) return;
   busy(true);
   try {
-    const data = await request("/session", { standalone: true });
+    const selected = $("model-mode").value;
+    const model = ["saved", "startup"].includes(selected) ? selected : "rules";
+    const data = await request("/session", { standalone: true, model });
     state.session = data.session_id;
-    state.sessionMode = "rules";
+    state.sessionMode = data.model_mode;
     state.project = false;
     state.proposal = null;
     state.resume = "";
     state.taskForm = null;
     transcript.replaceChildren();
     $("welcome").hidden = false;
-    $("service-mode").textContent = "本地运行";
+    $("service-mode").textContent = modelLabel(data.model_mode);
     $("project-label").textContent = "未连接";
     $("project-layers").hidden = $("bindings").hidden = true;
     $("project-settings").open = false;
@@ -481,6 +486,10 @@ async function newChat() {
   } finally {
     busy(false);
   }
+}
+
+function modelLabel(mode) {
+  return { rules: "离线规则", saved: "已保存的 API", api: "API 模型", cli: "启动 CLI" }[mode] || "本地运行";
 }
 
 async function loadProject(demo) {
@@ -514,8 +523,7 @@ async function loadProject(demo) {
     state.session = data.session_id;
     state.project = true;
     state.sessionMode = data.model_mode || model;
-    const usedModel = model === "rules" ? "离线规则" : model === "saved" ? "已保存的 API" :
-      model === "api" ? "自定义 API" : state.startupModel === "cli" ? "启动 CLI" : "启动 API";
+    const usedModel = model === "api" ? "自定义 API" : modelLabel(state.sessionMode);
     $("service-mode").textContent = usedModel;
     if (model === "api") {
       clearModelTest();
@@ -531,7 +539,8 @@ async function loadProject(demo) {
     status.textContent = (demo ? "已打开合成数据示例" : "已加载本机工程") + " · " + usedModel;
     $("project-label").textContent = demo ? "合成示例" : "已连接";
     $("project-settings").open = false;
-    tell(demo ? "已加载合成工程。可以检查图层、做工程分析，或开始选址。" : "已加载工程。请选择任务或继续描述目标。");
+    tell(demo ? "已加载合成工程。可以了解图层，也可以直接描述要完成的空间分析。" :
+      "已读取工程图层。可以先了解手头的数据，或直接告诉我想分析什么。");
     flag("chat-state", "可发送指令", "active");
     ready = true;
   } catch (error) {
@@ -593,6 +602,7 @@ function showPreview(data) {
     if (display) rows.append(make("li", "", roles[role] + "图层：" + display));
   }
   if (rows.childNodes.length) card.append(rows);
+  renderVectorPlan(card, data.plan);
   const buttons = make("div", "proposal-actions");
   const confirm = make("button", "button button-primary", "确认并执行");
   const revise = make("button", "button button-secondary", data.fields ? "调整参数" : "继续修改");
@@ -612,6 +622,38 @@ function showPreview(data) {
     else input.focus();
   });
   flag("chat-state", "等待确认", "working");
+}
+
+function renderVectorPlan(card, plan) {
+  if (!plan || !Array.isArray(plan.steps)) return;
+  const kind = { line: "线", polygon: "面", spectral_stack: "B04/B08 光谱栈", scl: "SCL 掩膜", json: "JSON 报告" };
+  const ports = { input: "输入", overlay: "叠加范围", reflectance: "光谱", scl: "SCL",
+    earlier: "早期", later: "晚期", delta: "差值", study_area: "研究区", parcels: "地块" };
+  const sources = make("ul");
+  const names = new Map();
+  for (const row of plan.evidence || []) {
+    names.set(row.id, row.label);
+    sources.append(make("li", "", [row.label + "（" + row.id + "）", kind[row.geometry], row.crs, row.origin].join(" · ")));
+  }
+  const steps = make("ol");
+  for (const step of plan.steps) {
+    const inputs = Object.entries(step.inputs).map(([port, id]) =>
+      (ports[port] || port) + "：" + (names.get(id) || id) + "（" + id + "）");
+    const item = make("li");
+    item.append(make("strong", "", step.title + "（" + step.id + "）"),
+      make("p", "caption", inputs.join("；") + "。 " + step.why + "。"));
+    steps.append(item);
+    names.set(step.id, step.title);
+  }
+  const deliverables = make("ul");
+  for (const row of plan.outputs || []) {
+    const format = row.kind === "json" ? "JSON 报告" : row.kind === "raster" ? "GeoTIFF" : "GeoPackage";
+    deliverables.append(make("li", "", (names.get(row.id) || row.label) + "（" + row.id + "） · " + format));
+  }
+  const spatialSeries = plan.outputs?.some((row) => row.kind === "raster");
+  deliverables.append(make("li", "", spatialSeries ? "地块覆盖 CSV、已确认方案与输入证据" : "已确认方案与输入证据、运行清单"));
+  card.append(make("h4", "", "已读取的输入"), sources,
+    make("h4", "", "步骤与依赖"), steps, make("h4", "", "将生成的成果"), deliverables);
 }
 
 function renderTaskForm(data) {
@@ -687,7 +729,7 @@ async function sendMessage(raw, source = "text") {
   flag("chat-state", "整理中", "working");
   busy(true);
   try {
-    const data = await request("/message", { session_id: state.session, text: intent, options }, source === "remote-demo" ? 120000 : 60000);
+    const data = await request("/message", { session_id: state.session, text: intent, options }, 120000);
     if (data.state !== "guide" || data.action === "cancel") {
       state.taskForm?.remove();
       state.taskForm = null;
@@ -702,6 +744,23 @@ async function sendMessage(raw, source = "text") {
         attach.type = "button";
         attach.addEventListener("click", showProjectSettings);
         transcript.append(attach);
+      } else if (data.candidates?.length || data.excluded?.length) {
+        const details = make("details", "proposal-card");
+        details.open = true;
+        details.append(make("summary", "", "核对本地检查的图层名称和编号"));
+        const list = make("ul");
+        const labels = { point: "点", line: "线", polygon: "面", spectral_stack: "B04/B08 光谱栈", scl: "SCL" };
+        for (const row of data.candidates || []) {
+          const why = [row.label + "（" + row.id + "）", labels[row.geometry], row.crs, row.date].filter(Boolean);
+          if (row.fields?.length) why.push(row.fields.map((field) => field.label + "（" + field.id + "）").join("、"));
+          list.append(make("li", "", why.join(" · ")));
+        }
+        for (const row of data.excluded || []) {
+          list.append(make("li", "caption", row.label + "（" + row.id + "）：未入选，" + row.reason));
+        }
+        details.append(list);
+        transcript.append(details);
+        $("project-layers").open = true;
       } else if (data.fields) {
         renderTaskForm(data);
       } else if (state.project && data.needs?.length) {
@@ -855,7 +914,8 @@ function presentResult({ result, message, prior }) {
 
 function showTaskResult(result) {
   $("result-title").textContent = result.title;
-  flag("result-state", result.quality?.status === "no_valid_overlap" ? "无共同观测" : "执行完成", "active");
+  flag("result-state", (result.quality?.status || result.parcel_analysis?.status) === "no_valid_overlap" ?
+    "无共同观测" : "执行完成", "active");
   const panel = $("task-result");
   panel.replaceChildren();
   const metrics = { ...result.metrics };
@@ -890,6 +950,14 @@ function showTaskResult(result) {
     if (quality.qa.passed) diagnostics.append(make("p", "caption", "网格、共同有效掩膜、差值和分级均已校验。"));
     panel.append(diagnostics);
   }
+  if (result.parcel_analysis) renderParcelCoverage(panel, result.parcel_analysis);
+  if (result.task === "vector_plan") {
+    const reusable = (result.artifacts || []).filter((artifact) => artifact.reuse_id);
+    if (reusable.length) panel.append(make("p", "caption",
+      "在本次对话中可继续使用：" + reusable.map((artifact) =>
+        artifact.label + "（" + artifact.step_id + " / " + artifact.reuse_id + "）").join("；")));
+    panel.append(make("p", "caption", "复用已校验节点：" + (result.reused || 0)));
+  }
   const list = make("ul", "artifact-list");
   for (const artifact of result.artifacts || []) {
     const row = make("li");
@@ -913,6 +981,40 @@ function showTaskResult(result) {
     list.append(row);
   }
   panel.append(list);
+}
+
+function renderParcelCoverage(panel, analysis) {
+  const aoi = analysis.aoi;
+  const count = aoi.class_counts;
+  const formatPercent = (value) => value == null ? "无像元" : numberFormat.format(value * 100) + "%";
+  panel.append(make("h3", "", "研究区观测质量"),
+    make("p", "caption", "早期有效 " + aoi.a_valid + " · 晚期有效 " + aoi.b_valid +
+      " · 研究区外 " + analysis.outside_aoi + " · 增加 / 稳定 / 减少 " + [count.increase, count.stable, count.decrease].join(" / ")),
+    make("p", "caption", "仅使用研究区内两期均有效的像元。未知不代表零变化；NDVI 变化不能直接推出地类变化。"));
+  if (analysis.cutoff_reused) panel.append(make("p", "caption", "仅更新覆盖标记，沿用已核验的 NDVI 差值。"));
+  const group = make("details", "qa-details");
+  group.open = true;
+  group.append(make("summary", "", "地块覆盖与配对平均差值（" + analysis.parcel_count + " 个）"));
+  const list = make("ul", "parcel-coverage-list");
+  for (const row of analysis.parcels || []) {
+    const item = make("li");
+    const status = row.status === "no_grid_support" ? "不含共同网格的像元中心" :
+      row.status === "no_valid_overlap" ? "无共同有效观测" : row.low_coverage ? "低覆盖" : "通过覆盖阈值";
+    const details = row.joint_valid + " / " + row.total + " · " + formatPercent(row.coverage) + " · " + status +
+      (row.mean_delta == null ? "" : " · 平均 ΔNDVI " + numberFormat.format(row.mean_delta));
+    item.append(make("strong", "", row.id), make("span", "caption", details));
+    if (row.coverage != null) {
+      const bar = make("progress");
+      bar.max = 1;
+      bar.value = row.coverage;
+      bar.setAttribute("aria-label", row.id + " 的共同有效覆盖率");
+      item.append(bar);
+    }
+    list.append(item);
+  }
+  group.append(list);
+  if (analysis.parcel_count > analysis.parcels.length) group.append(make("p", "caption", "这里只展示前 100 个地块，完整结果请看 CSV 或 JSON。"));
+  panel.append(group);
 }
 
 function numeric(value) {

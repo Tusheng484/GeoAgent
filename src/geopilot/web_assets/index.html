@@ -40,7 +40,7 @@
         </form>
       </details>
       <details class="settings" id="model-settings">
-        <summary>选址模型</summary>
+        <summary>分析模型</summary>
         <section class="model-section" aria-label="模型设置">
           <label for="model-mode">指令解析方式</label>
           <select id="model-mode" aria-describedby="model-status">
@@ -58,7 +58,7 @@
             <input id="model-name" autocomplete="off" spellcheck="false" autocapitalize="none" placeholder="从模型提供方复制准确名称" maxlength="300" required>
             <label for="model-key">API 密钥</label>
             <input type="password" id="model-key" autocomplete="new-password" spellcheck="false" autocapitalize="none" maxlength="4096" placeholder="无需鉴权的本机模型可留空" aria-describedby="key-help">
-            <p class="caption field-help" id="key-help">测试会把密钥和一条探测请求发往你填写的地址，可能产生少量用量。使用 API 时，选址指令会发送给模型处理。</p>
+            <p class="caption field-help" id="key-help">测试会把密钥和一条探测请求发往你填写的地址，可能产生少量用量。使用 API 时会发送任务文字；多步分析还会发送有限图层元数据（如名称、类型、日期、字段名、坐标系）及后续的汇总质检计数。不会发送文件、字段值或本机路径。</p>
             <button type="submit" class="button button-primary wide" id="test-model">向该地址发送测试</button>
             <div id="remember-controls" hidden>
               <button type="button" class="button button-secondary wide" id="remember-model">记住此配置</button>
@@ -109,11 +109,11 @@
           <div class="thread-scroll" id="thread-scroll">
             <section class="welcome" id="welcome" aria-labelledby="welcome-title">
               <div class="welcome-mark" aria-hidden="true"><span></span><span></span><span></span></div>
-              <h2 id="welcome-title">今天要做什么地理分析？</h2>
-              <p>描述目标和手头的数据。我会补问必要信息，生成可以核对的方案。</p>
+              <h2 id="welcome-title">我是 GeoPilot，你的 GIS 分析助手</h2>
+              <p>可以问我图层特征、坐标系或分析方法，也可以描述目标，让我准备可确认的 QGIS 方案。</p>
               <div class="starters" aria-label="任务示例">
                 <button class="suggestion starter" type="button" data-prompt="检查 QGIS 工程图层"><strong>检查工程图层</strong><span>核对数据源、类型与坐标系</span></button>
-                <button class="suggestion starter" type="button" data-prompt="给道路做 300 米缓冲"><strong>做道路缓冲</strong><span>选择线或面图层，生成缓冲区</span></button>
+                <button class="suggestion starter" type="button" data-prompt="给道路做 300 米缓冲"><strong>做道路缓冲</strong><span>按距离生成缓冲区</span></button>
                 <button class="suggestion starter remote-starter" type="button" data-prompt="比较两期影像的 NDVI 变化"><strong>比较双期 NDVI</strong><span>核对波段、像元网格与有效观测</span></button>
               </div>
               <button class="suggestion catalog-link" type="button" data-prompt="任务目录">查看任务目录</button>

@@ -120,3 +120,23 @@ class ProjectSourceTests(unittest.TestCase):
         new = inspect_source(self.project)
         self.assertNotIn("dem", new["suggestions"])
         self.assertIn("sidecars", next(row["problem"] for row in new["layers"] if row["id"] == "dem-id"))
+
+    def test_multiband_geotiff_is_described_but_cannot_be_bound_as_dem(self):
+        def spectral_report(app, args, *, directory):
+            response = self.report(app, args, directory=directory)
+            if app == "gdalinfo":
+                response.stdout.update(size=[50, 60], bands=[
+                    {"band": 1, "description": "B04"}, {"band": 2, "description": "B08"},
+                ])
+            return response
+
+        self.backend._app.side_effect = spectral_report
+        review = inspect_source(self.project)
+        row = next(row for row in review["layers"] if row["id"] == "dem-id")
+        self.assertIsNone(row["problem"])
+        self.assertEqual((row["geometry"], row["band_count"], row["size"]), ("raster", 2, (50, 60)))
+        self.assertEqual(row["spectral_bands"], {"B04": 1, "B08": 2})
+        self.assertNotIn("dem", review["suggestions"])
+        with self.assertRaisesRegex(SourceError, "dem"):
+            prepare_source(self.project, {**review["suggestions"], "dem": "dem-id"},
+                           dem_metres=True, confirmed=True, review_token=review["review_token"])

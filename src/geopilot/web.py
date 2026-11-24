@@ -1,13 +1,16 @@
 """Loopback browser entry point for the versioned GeoPilot local agent."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
+import csv
 from dataclasses import dataclass, field
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
 from pathlib import Path
 from secrets import compare_digest, token_urlsafe
+import shutil
 import subprocess
 import sys
 from threading import BoundedSemaphore, Lock, Timer
@@ -16,8 +19,9 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from geopilot import __version__
-from geopilot.agent import engineering
+from geopilot.agent import engineering, sentinel_plan, vector_plan
 from geopilot.tools.processing import ProcessingBackend
+from geopilot.tools.registry import VECTOR
 
 ASSETS = Path(__file__).with_name("web_assets")
 ROLES = {"study_area": "研究区", "roads": "道路", "dem": "高程 DEM",
@@ -38,7 +42,7 @@ MODEL_FORGET_ROUTE = "/api/v1/model/forget"
 def register(commands):
     cmd = commands.add_parser("serve", help="Run the local browser agent (127.0.0.1 only)")
     cmd.add_argument("--port", type=int, default=8765)
-    cmd.add_argument("--workspace", type=Path, default=Path.home() / "gp-agent")
+    cmd.add_argument("--workspace", type=Path, help="Local results workspace (default: ./outputs)")
     cmd.add_argument("--qgis-root", type=Path)
     cmd.add_argument("--model", choices=("rules", "api", "cli"), default="rules")
     cmd.add_argument("--demo-generator", type=Path, help="Trusted GeoPilot example generator")
@@ -107,8 +111,11 @@ def _core_command():
 
 def _public_layers(inventory):
     return [{**{key: row.get(key) for key in ("id", "label", "geometry", "crs", "fields", "problem")},
-             "source_name": Path(row["path"]).name if row.get("path") else None}
-            for row in inventory["layers"]]
+             **{key: row[key] for key in ("band_count", "size", "pixel_size", "spectral_bands", "acquisition_date",
+                                         "dem_problem") if key in row},
+             "source_name": Path(row["path"]).name if row.get("path") else None,
+             "vector_id": f"src_{i:03d}" if row.get("geometry") in VECTOR and not row.get("problem") else None}
+            for i, row in enumerate(inventory["layers"], 1)]
 
 
 @dataclass
@@ -131,6 +138,12 @@ class Session:
     task_dialogue: engineering.EngineeringDialogue = field(default_factory=engineering.EngineeringDialogue)
     last_result: dict | None = None
     remote_sample: dict | None = None
+    vector_turns: tuple[str, ...] = ()
+    vector_artifacts: dict = field(default_factory=dict)
+    model_enabled: bool = False
+    sentinel_turns: tuple[str, ...] = ()
+    sentinel_graph: dict | None = None
+    sentinel_baseline: dict | None = None
 
     @property
     def workspace(self):
@@ -146,7 +159,7 @@ class _TestedModel:
 
 
 class LocalAgent:
-    def __init__(self, workspace, *, qgis_root=None, model="rules", demo_generator=None):
+    def __init__(self, workspace, *, qgis_root=None, model="rules", demo_generator=None, model_profile_dir=None):
         from geopilot.agent.model_store import ModelStore
         from geopilot.agent.providers import build_model_planner
 
@@ -162,7 +175,7 @@ class LocalAgent:
         self.lock = Lock()
         self._tested_models = {}
         self._model_test_slots = BoundedSemaphore(2)
-        self._model_store = ModelStore(self.workspace / ".model-profile")
+        self._model_store = ModelStore(model_profile_dir or self.workspace / ".model-profile")
         self._model_store_lock = Lock()
         self._saved_generation = 0
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="geopilot")
@@ -329,16 +342,28 @@ class LocalAgent:
         from geopilot.agent.providers import api_model_planner, build_model_planner
 
         if "standalone" in body:
-            if set(body) != {"standalone"} or body["standalone"] is not True:
-                raise ValueError("独立会话无需选择工程或模型。")
+            chosen = body.get("model", "rules")
+            if set(body) - {"standalone", "model"} or body["standalone"] is not True or chosen not in ("rules", "saved", "startup"):
+                raise ValueError("独立会话可选择本机规则、已保存的 API 或启动时配置的模型。")
+            generation = None
+            mode = self.model if chosen == "startup" else chosen
+            if mode == "saved":
+                config, generation = self._load_saved_model()
+                planner = api_model_planner(config)
+            else:
+                planner = build_model_planner(mode) if mode != "rules" else None
             sid = uuid4().hex[:16]
             directory = self.workspace / sid
-            with self.lock:
-                if len(self.sessions) >= 64:
-                    raise ValueError("当前进程会话数已达上限，请重启本地服务。")
-                directory.mkdir(exist_ok=False)
-                self.sessions[sid] = Session(None, self.qgis_root, directory, {}, Dialogue(), False)
-            return {"session_id": sid, "model_mode": "rules"}
+            with (self._model_store_lock if generation is not None else nullcontext()):
+                if generation is not None and generation != self._saved_generation:
+                    raise ValueError("已保存的模型配置已改变，请重新选择模型。")
+                with self.lock:
+                    if len(self.sessions) >= 64:
+                        raise ValueError("当前进程会话数已达上限，请重启本地服务。")
+                    directory.mkdir(exist_ok=False)
+                    self.sessions[sid] = Session(None, self.qgis_root, directory, {}, planner or Dialogue(), False,
+                                                 saved_generation=generation, model_enabled=planner is not None)
+            return {"session_id": sid, "model_mode": mode}
         if set(body) - {"qgis_root", "project", "demo", "model", "config_id"}:
             raise ValueError("未知的会话参数。")
         chosen = body.get("model", "startup")
@@ -388,7 +413,8 @@ class LocalAgent:
             if p.returncode or not project.is_file():
                 raise RuntimeError((p.stderr or p.stdout or "演示工程生成失败。")[-1400:])
         inventory = inspect_source(project, qgis)
-        state = Session(project, qgis, directory, inventory, planner, demo, saved_generation=saved_generation)
+        state = Session(project, qgis, directory, inventory, planner, demo, saved_generation=saved_generation,
+                        model_enabled=model_mode in {"api", "saved", "cli"})
         with (self._model_store_lock if saved_generation is not None else nullcontext()):
             if saved_generation is not None and saved_generation != self._saved_generation:
                 raise ValueError("已保存的模型配置已改变，请重新选择模型。")
@@ -428,17 +454,18 @@ class LocalAgent:
             if s.busy:
                 raise ValueError("当前分析仍在运行。")
             s.proposal = None
+            explanation = s.model_enabled and engineering.wants_explanation(prompt)
+            resolved = None if explanation else self._sentinel_message(s, prompt)
+            if resolved is not None:
+                return resolved
+            resolved = self._vector_message(s, prompt, opts, explanation=explanation)
+            if resolved is not None:
+                return resolved
             resolved = self._engineering_message(s, prompt, opts)
             if resolved is not None:
                 return resolved
             if prompt.strip():
-                if s.saved_generation is None:
-                    planner = s.planner
-                else:
-                    with self._model_store_lock:
-                        if s.saved_generation != self._saved_generation or s.planner is None:
-                            raise ValueError("已保存的模型配置已改变，请重新加载工程选择模型。")
-                        planner = s.planner
+                planner = self._session_planner(s)
                 s.drafts = None
                 raw = _plan(planner.propose(prompt, has_baseline=s.baseline is not None), s.baseline)
                 if "question" in raw:
@@ -460,7 +487,8 @@ class LocalAgent:
                 if not lid:
                     continue
                 row = rows.get(lid) if isinstance(lid, str) else None
-                if row is None or row.get("problem") or row["geometry"] not in GEOMETRY[role]:
+                if (row is None or row.get("problem") or row["geometry"] not in GEOMETRY[role]
+                        or (role == "dem" and row.get("dem_problem"))):
                     raise ValueError(f"{ROLES[role]}绑定不可用。")
                 selected[role] = lid
             needs.extend(ROLES[role] for role in required if role not in selected)
@@ -511,8 +539,177 @@ class LocalAgent:
             return {"state": "preview", "proposal_id": pid,
                     "message": summary + "请核对图层及口径后再执行。", "plan": detail}
 
-    def _engineering_message(self, s, prompt, options):
+    def _session_planner(self, s):
+        if s.saved_generation is None:
+            return s.planner
+        with self._model_store_lock:
+            if s.saved_generation != self._saved_generation or s.planner is None:
+                raise ValueError("已保存的模型配置已改变，请重新选择模型。")
+            return s.planner
+
+    def _sentinel_message(self, s, prompt, *, requested=False):
+        from geopilot.remote_sensing._runtime import RasterProcessingError
+
+        kind, _ = engineering.route(prompt)
+        if kind == "cancel":
+            s.sentinel_turns, s.sentinel_graph = (), None
+            return None
+        explicit = requested or sentinel_plan.route(prompt)
+        followup = not explicit and sentinel_plan.route(prompt, pending=bool(s.sentinel_turns))
+        if not (explicit or followup):
+            if prompt.strip() and kind not in {"result", "guide", "inventory"}:
+                s.sentinel_turns, s.sentinel_graph = (), None
+            return None
+        if s.project is None:
+            return {"state": "clarify", "action": "project",
+                    "message": "请加载包含两期本地光谱/SCL、研究区和地块的 QGIS 工程，并选择分析模型。"}
+        if not s.model_enabled:
+            return {"state": "clarify", "action": "project",
+                    "message": "此工具链由模型组装。请在工程设置选择已保存 API、自定义 API 或启动模型，并重新加载同一工程。"}
+        planner = self._session_planner(s)
+        s.task_dialogue.reset()
+        s.vector_turns, s.drafts = (), None
+        turns = (*s.sentinel_turns, prompt.strip())[-3:] if followup else (prompt.strip(),)
+        s.sentinel_turns = turns
+        assets, omitted, project_sig = sentinel_plan.catalog(s.project, s.inventory, s.qgis)
+        local_rows = sentinel_plan.evidence(assets, local=True)
+        extra = {"candidates": local_rows[:40], "excluded": omitted}
+        if problem := sentinel_plan.missing(assets):
+            return {"state": "clarify", "message": problem, **extra}
+        baseline = s.sentinel_baseline
+        response = planner.propose_sentinel(
+            turns, assets, s.sentinel_graph if followup else None,
+            baseline["qa"] if followup and baseline else None,
+        )
+        if set(response) == {"clarify"} and type(response["clarify"]) is str and response["clarify"] in sentinel_plan.QUESTIONS:
+            issue = response["clarify"]
+            if issue in {"aoi", "parcels"}:
+                extra["candidates"] = [row for row in local_rows if row["geometry"] == "polygon"]
+            elif issue == "scenes":
+                extra["candidates"] = [row for row in local_rows if row["geometry"] != "polygon"]
+            return {"state": "clarify", "message": sentinel_plan.QUESTIONS[issue], **extra}
+        try:
+            plan = sentinel_plan.compile_plan(response, assets)
+            review = sentinel_plan.review(plan, assets, s.qgis)
+        except (OSError, ValueError, RasterProcessingError) as error:
+            message = str(error)[:500]
+            if any(word in message.lower() for word in ("same grid", "coarser grid", "must match", "reflectance crs", "fully covered")):
+                message = ("所选图层的 CRS、共同网格或研究区覆盖不满足契约。"
+                           "请在本机准备同一米制投影与完全对齐的 B04/B08 GeoTIFF；SCL 必须同格或严格对齐的 2 倍粗格。"
+                           "然后重新加载工程。校验详情：" + message)
+            return {"state": "clarify", "message": message, **extra}
+        s.sentinel_graph = plan.graph
+        same_inputs = baseline and baseline["review"]["source_sha256"] == review["source_sha256"]
+        reuse = bool(same_inputs and baseline["plan"].a == plan.a and baseline["plan"].b == plan.b
+                     and baseline["plan"].aoi == plan.aoi and baseline["plan"].parcels == plan.parcels
+                     and baseline["plan"].id_field == plan.id_field and baseline["plan"].threshold == plan.threshold
+                     and baseline["plan"].cutoff != plan.cutoff)
+        confirmed = sentinel_plan.preview(plan, assets, review, reuse=reuse)
+        pid = uuid4().hex
+        s.proposal = {"id": pid, "task": sentinel_plan.TASK, "plan": plan, "qgis": s.qgis, "review": review,
+                      "project_signature": project_sig, "sentinel_preview": confirmed, "reuse_baseline": baseline if reuse else None}
+        return {"state": "preview", "task": sentinel_plan.TASK, "title": sentinel_plan.TITLE,
+                "proposal_id": pid, "plan": confirmed,
+                "message": "已核验两期影像、各期 SCL 与研究区/地块。请检查依赖、差值方向和覆盖率口径再执行。"}
+
+    def _vector_message(self, s, prompt, options, *, explanation=False):
+        if not prompt.strip() or not s.model_enabled or options.get("remote_demo"):
+            return None
         kind, normalized = engineering.route(prompt)
+        model_tasks = {*vector_plan.VECTOR_OPS, None, "ambiguous", "slope", "unsupported_remote"}
+        if not explanation and (kind not in model_tasks or (s.project is None and kind in vector_plan.VECTOR_OPS)):
+            s.vector_turns = ()
+            return None
+        planner = self._session_planner(s)
+        follow_up = kind is None or explanation or normalized.startswith(
+            ("再", "然后", "继续", "也", "改", "加", "追加", "并", "还", "also ", "then "))
+        turns = (*s.vector_turns, prompt.strip())[-3:] if follow_up else (prompt.strip(),)
+        sources = vector_plan.reviewed_sources(s.inventory) if s.project else {}
+        recent = None
+        refers_to_previous = any(vector_plan.refers_to_previous(turn) for turn in turns)
+        if refers_to_previous:
+            sources.update(s.vector_artifacts)
+            if s.last_result:
+                result = s.last_result["result"]
+                recent = {"task": result.get("task", "suitability"),
+                          "metrics": result.get("metrics", {}),
+                          **{key: result[key] for key in ("area_m2", "delta_m2") if key in result}}
+                if result.get("task") == sentinel_plan.TASK:
+                    summary = result["parcel_analysis"]
+                    recent.update({key: summary[key] for key in ("threshold", "cutoff")})
+                    recent["parcel_coverage"] = {"total": summary["parcel_count"], "assessed": summary["assessed_count"],
+                                                 "below_cutoff": summary["low_coverage_count"],
+                                                 "no_grid": summary["no_grid_count"]}
+                    recent["pixel_classes"] = summary["aoi"]["class_counts"]
+        compiled, compile_error = None, None
+        for correction in (False, True):
+            response, labels = planner.propose_vector(turns, s.inventory, sources, recent_result=recent,
+                                                      active_task=s.task_dialogue.kind,
+                                                      correct_unknown_reference=correction)
+            if explanation or not sources or "steps" not in response:
+                break
+            if refers_to_previous and not s.vector_artifacts:
+                return {"state": "clarify", "message": "本轮还没有可以参与矢量解算的上次成果。请先生成矢量文件，或指定一个工程图层。"}
+            try:
+                compiled = vector_plan.compile_plan(response, s.inventory["working_crs"], sources,
+                                                    turns=turns, visible_labels=labels)
+            except vector_plan.UnknownGraphReference as error:
+                if not correction:
+                    continue
+                compile_error = error
+            except ValueError as error:
+                compile_error = error
+            break
+        s.vector_turns = turns
+        if set(response) == {"answer"}:
+            return {"state": "guide", "message": response["answer"]}
+        if (set(response) in ({"clarify"}, {"clarify", "question"}) and type(response["clarify"]) is str
+                and response["clarify"] in vector_plan.QUESTIONS):
+            issue = response["clarify"]
+            return {"state": "clarify", "message": response.get("question", vector_plan.QUESTIONS[issue]),
+                    "candidates": vector_plan.candidates(sources, polygons_only=issue == "overlay")
+                    if issue in {"input", "overlay", "ambiguous"} else []}
+        if explanation:
+            return {"state": "clarify", "message": "你想了解数据特征、分析原理，还是在 QGIS 中操作的方法？"}
+        task = response.get("task")
+        if s.project is None and (task in ("project", "slope", "suitability") or "steps" in response):
+            return {"state": "clarify", "action": "project", "message": "这项分析需要工程图层。请加载本地 QGIS 工程或打开合成工程。"}
+        if set(response) == {"task"} and task in vector_plan.SPECIAL_TASKS:
+            if task == "sentinel_parcels":
+                return self._sentinel_message(s, prompt, requested=True)
+            if task == "suitability":
+                s.task_dialogue.reset()
+                return None
+            return self._engineering_message(s, prompt, options, requested=task)
+        if set(response) == {"task", "input"} and task == "slope" and type(response["input"]) is str:
+            row = vector_plan.reviewed_rasters(s.inventory).get(response["input"])
+            if row is not None and not row.get("dem_problem"):
+                return self._engineering_message(s, prompt, options, requested=task, model_input=row["id"])
+        try:
+            if compile_error is not None:
+                raise compile_error
+            if not sources:
+                raise ValueError("当前工程没有可用于矢量解算的点、线或面图层。")
+            if compiled is None:
+                raise ValueError("请明确要处理的图层、分析步骤和期望成果。")
+            workflow, preview = compiled
+            workflow = vector_plan.bind_confirmed_sources(workflow, sources, preview)
+        except ValueError as error:
+            return {"state": "clarify", "message": str(error)[:1000],
+                    "candidates": vector_plan.candidates(sources)}
+        s.task_dialogue.reset()
+        s.drafts = None
+        pid = uuid4().hex
+        s.proposal = {"id": pid, "task": vector_plan.TASK, "workflow": workflow, "qgis": s.qgis,
+                      "vector_preview": preview}
+        return {"state": "preview", "task": vector_plan.TASK, "title": vector_plan.TITLE,
+                "proposal_id": pid, "message": "已检查工程并生成矢量方案。请核对图层、步骤依赖和成果，再确认执行。",
+                "plan": preview}
+
+    def _engineering_message(self, s, prompt, options, *, requested=None, model_input=None):
+        kind, normalized = engineering.route(prompt)
+        if requested:
+            kind = requested
         dialogue = s.task_dialogue
         if kind == "cancel":
             dialogue.reset()
@@ -533,7 +730,9 @@ class LocalAgent:
         if kind in {"unsupported_remote", "remote_choice"}:
             return engineering.clarify_remote_method()
         if kind == "ambiguous":
-            return {"state": "guide", "message": "这条指令包含多项操作。请先指定其中一项、核对成果，再继续下一步。"}
+            if s.project is None:
+                return {"state": "clarify", "action": "project", "message": "这项分析需要先加载 QGIS 工程；复合矢量分析需要选择模型。"}
+            return {"state": "guide", "message": "多步矢量分析可在工程设置中选择 API 或启动模型后执行。本地规则模式一次处理一个工具。"}
         if kind == "suitability":
             dialogue.reset()
         task = kind or dialogue.kind
@@ -553,6 +752,8 @@ class LocalAgent:
             provided = {}
         draft = engineering.EngineeringDialogue(dialogue.kind, dict(dialogue.values))
         issue = draft.update(kind, normalized, provided, s.inventory)
+        if model_input and not provided.get("input"):
+            draft.values["input"] = model_input
         form = draft.form(s.inventory, s.qgis is None, self.remote_demo_generator is not None)
         s.task_dialogue = dialogue = draft
         if options.get("remote_demo") is True and task in engineering.REMOTE_TASKS:
@@ -623,11 +824,16 @@ class LocalAgent:
                 raise ValueError("方案已过期、已执行或任务正在运行。")
             proposal, s.proposal = s.proposal, None
             s.busy = True
-            if "workflow" not in proposal:
+            if "workflow" not in proposal and proposal.get("task") != sentinel_plan.TASK:
                 s.counter += 1
             jid = uuid4().hex
             rev = f"V{s.counter}"
-            title = engineering.TASKS[proposal["task"]] if "workflow" in proposal else rev
+            if proposal.get("task") == sentinel_plan.TASK:
+                title = sentinel_plan.TITLE
+            elif proposal.get("task") == vector_plan.TASK:
+                title = vector_plan.TITLE
+            else:
+                title = engineering.TASKS[proposal["task"]] if "workflow" in proposal else rev
             s.jobs[jid] = {"state": "running", "message": f"正在运行 {title}。"}
             self.pool.submit(self._run, s, jid, rev, proposal)
             return {"job_id": jid, "state": "running"}
@@ -640,9 +846,12 @@ class LocalAgent:
             return s.jobs[jid]
 
     def _run(self, session, jid, revision, proposal):
-        general = "workflow" in proposal
+        sentinel = proposal.get("task") == sentinel_plan.TASK
+        general = "workflow" in proposal or sentinel
         try:
-            if general:
+            if sentinel:
+                result, message = self._execute_sentinel(session, jid, proposal)
+            elif general:
                 result, message = self._execute_engineering(session, proposal)
             else:
                 result = self._execute_revision(session, revision, proposal)
@@ -652,6 +861,8 @@ class LocalAgent:
         except Exception as exc:
             with session.lock:
                 session.jobs[jid] = {"state": "failed", "message": str(exc)[:2200] or "分析失败。"}
+                if proposal.get("reuse_rejected"):
+                    session.sentinel_baseline = None
                 session.busy = False
             return
         with session.lock:
@@ -661,8 +872,90 @@ class LocalAgent:
                 session.drafts = None
                 if session.planner is not None:
                     session.planner.reset()
+            if proposal.get("task") == vector_plan.TASK:
+                session.vector_turns = ()
+                published = proposal.get("published_vectors", {})
+                if published:
+                    session.vector_artifacts = published
+            if sentinel:
+                session.sentinel_baseline = proposal["sentinel_result"]
             session.last_result = session.jobs[jid] = {"state": "succeeded", "message": message, "result": result}
             session.busy = False
+
+    def _execute_sentinel(self, session, jid, proposal):
+        from geopilot.agent.project_source import _read_project
+        from geopilot.remote_sensing.sentinel_parcels import (
+            SentinelReuseUnavailable, reuse_sentinel_cutoff, run_sentinel_parcels,
+        )
+
+        _, stamp, digest = _read_project(session.project)
+        if (stamp, digest) != proposal["project_signature"]:
+            raise ValueError("已保存工程在预览后发生变化，请重新加载并检查。")
+        plan, review, baseline = proposal["plan"], proposal["review"], proposal["reuse_baseline"]
+        parent = session.workspace / "sentinel-runs"
+        parent.mkdir(parents=True, exist_ok=True)
+        if parent.resolve() != parent:
+            raise ValueError("Sentinel 成果目录不是规范的本机路径。")
+        output = parent / jid
+        kwargs = {"review_token": review["review_token"], "parcel_id_field": plan.id_field,
+                  "threshold": plan.threshold, "low_coverage_below": plan.cutoff}
+        if baseline:
+            try:
+                files = reuse_sentinel_cutoff(plan.a, plan.b, plan.aoi, plan.parcels, output,
+                                              baseline=baseline["files"],
+                                              baseline_statistics_sha256=baseline["files"].statistics_sha256, **kwargs)
+            except SentinelReuseUnavailable:
+                proposal["reuse_rejected"] = True
+                raise ValueError("上次成果无法再校验。本轮未发布；请重新生成一个完整计算方案。") from None
+        else:
+            files = run_sentinel_parcels(plan.a, plan.b, plan.aoi, plan.parcels, output, qgis_root=proposal["qgis"], **kwargs)
+        report_bytes = files.statistics.read_bytes()
+        if sha256(report_bytes).hexdigest() != files.statistics_sha256:
+            raise ValueError("成果报告已变化，未采用其中的统计。请重新运行。")
+        report = json.loads(report_bytes)
+        aoi, parcels = report["aoi"], report["parcels"]
+        summary = {"status": aoi["status"], "total": aoi["total"], "joint_valid": aoi["joint_valid"],
+                   "unknown": aoi["unknown"], "coverage": aoi["coverage"], "parcel_count": len(parcels),
+                   "low_coverage_count": sum(row["low_coverage"] is True for row in parcels.values()),
+                   "no_grid_count": sum(row["status"] == "no_grid_support" for row in parcels.values())}
+        summary["assessed_count"] = summary["parcel_count"] - summary["no_grid_count"]
+        proposal["sentinel_result"] = {"files": files, "plan": plan, "review": review, "qa": summary}
+        local_table = output / "parcel_coverage.csv"
+        columns = ("total", "a_valid", "b_valid", "joint_valid", "unknown", "coverage", "mean_a_paired",
+                   "mean_b_paired", "mean_delta", "low_coverage", "status")
+        with local_table.open("x", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(("parcel_id", *columns, "decrease", "stable", "increase"))
+            for ident, row in parcels.items():
+                excel_safe = "'" + ident if ident.lstrip().startswith(("=", "+", "-", "@")) else ident
+                writer.writerow((excel_safe, *(row[key] for key in columns),
+                                 *(row["class_counts"][key] for key in ("decrease", "stable", "increase"))))
+        approved = output / "confirmed-plan.json"
+        _write(approved, {"schema_version": 1, "run_id": jid, "review": review, **proposal["sentinel_preview"],
+                          "execution": "coverage_cutoff_only" if baseline else "fused_gdal_windows",
+                          "reuse": report.get("reuse")})
+        items = [{"id": ident, **row} for ident, row in list(parcels.items())[:100]]
+        metrics = {"共同有效 / 研究区像元": f"{aoi['joint_valid']} / {aoi['total']}",
+                   "共同覆盖率": f"{aoi['coverage']:.1%}", "未知像元": aoi["unknown"],
+                   "低覆盖地块 / 可评估地块": f"{summary['low_coverage_count']} / {summary['assessed_count']}",
+                   "无格网支持地块": summary["no_grid_count"]}
+        if aoi["mean_delta"] is not None:
+            metrics["研究区平均 ΔNDVI"] = aoi["mean_delta"]
+        artifacts = [{"label": label, "path": str(path)} for label, path in (
+            ("NDVI 差值 GeoTIFF", files.delta), ("地块覆盖与变化 JSON", files.statistics),
+            ("地块覆盖 CSV", local_table), ("已确认方案与输入证据", approved))]
+        result = {"task": sentinel_plan.TASK, "title": sentinel_plan.TITLE, "metrics": metrics,
+                  "artifacts": artifacts, "parcel_analysis": {**summary, "aoi": aoi, "parcels": items,
+                  "outside_aoi": report["outside_aoi"], "threshold": plan.threshold, "cutoff": plan.cutoff,
+                  "cutoff_reused": bool(baseline)}}
+        prefix = "已复用已核验差值并更新低覆盖标记。" if baseline else "双期 NDVI 和地块覆盖统计已完成。"
+        if aoi["status"] == "no_valid_overlap":
+            return result, prefix + "研究区内没有两期共同有效观测，不能判断变化。"
+        message = (prefix + f"研究区共同覆盖 {aoi['coverage']:.1%}。"
+                   f"{summary['assessed_count']} 个可评估地块中，{summary['low_coverage_count']} 个低于覆盖阈值。")
+        if summary["no_grid_count"]:
+            message += f"另有 {summary['no_grid_count']} 个地块不含格网像元中心，无法计算覆盖率。"
+        return result, message
 
     def _execute_engineering(self, session, proposal):
         from geopilot.agent.project_source import _snapshot, inspect_source
@@ -670,7 +963,7 @@ class LocalAgent:
         from geopilot.execution.scheduler import run_workflow
 
         task, qgis = proposal["task"], proposal["qgis"]
-        title = engineering.TASKS[task]
+        title = vector_plan.TITLE if task == vector_plan.TASK else engineering.TASKS[task]
         if task in engineering.REMOTE_TASKS:
             if any(_snapshot(path, raster=True) != stamp for path, stamp in proposal["stamps"].items()):
                 raise ValueError("影像自方案检查后已变更，请重新生成方案。")
@@ -681,6 +974,11 @@ class LocalAgent:
         run = run_workflow(proposal["workflow"], work, backend=backend, cache=NodeCache(work / "cache"))
         if run.status != "succeeded":
             raise RuntimeError(f"{run.error or '分析失败'}。运行清单：{run.manifest}")
+        if task == vector_plan.TASK:
+            result, message, published = self._vector_result(run, session.directory, proposal["vector_preview"],
+                                                              proposal["workflow"].working_crs)
+            proposal["published_vectors"] = published
+            return result, message
         labels = {"ndvi_a": "A 期 NDVI", "ndvi_b": "B 期 NDVI", "ndvi_delta": "NDVI 差值",
                   "ndvi_classes": "变化分级", "ndvi_statistics": "质量与统计报告"}
         artifacts = [{"label": labels.get(name, title), "path": str(artifact.path)}
@@ -711,6 +1009,45 @@ class LocalAgent:
             result["metrics"] = {"面积（m²）": report["area_m2"], "要素": report["feature_count"]}
             message += f"共 {report['feature_count']:,} 个要素，投影平面面积合计 {report['area_m2']:,.2f} m²。"
         return result, message
+
+    @staticmethod
+    def _vector_result(run, directory, preview, working_crs):
+        from geopilot.execution.cache import sha256_file
+
+        artifacts, metrics, published = [], {}, {}
+        for i, row in enumerate(preview["outputs"], 1):
+            artifact = run.outputs[row["id"]]
+            entry = {"label": row["label"], "path": str(artifact.path), "kind": artifact.kind,
+                     "sha256": artifact.sha256, "step_id": row["id"]}
+            if artifact.kind in VECTOR:
+                handle = f"prev_{i:03d}"
+                entry["reuse_id"] = handle
+                # Keep a separate hash-checked copy outside the run workspace. The
+                # scheduler never accepts its active run or cache tree as input.
+                snapshot = directory / "published-vectors" / run.run_id / (handle + ".gpkg")
+                snapshot.parent.mkdir(parents=True, exist_ok=True)
+                if snapshot.parent.resolve() != snapshot.parent:
+                    raise ValueError("成果复用目录不是规范的本机路径。")
+                with artifact.path.open("rb") as source, snapshot.open("xb") as target:
+                    shutil.copyfileobj(source, target, length=1024 * 1024)
+                if sha256_file(snapshot) != artifact.sha256:
+                    raise RuntimeError("刚生成的矢量成果发生变化，无法保存为可复用输入。")
+                published[handle] = vector_plan.Source(handle, "上次矢量成果 · " + row["label"], artifact.kind,
+                                                       working_crs, snapshot, artifact.sha256,
+                                                       expected_sha256=artifact.sha256)
+            artifacts.append(entry)
+            if artifact.kind == "json":
+                report = json.loads(artifact.path.read_text(encoding="utf-8"))
+                metrics.update({f"{row['id']} · 面积（m²）": report["area_m2"],
+                                f"{row['id']} · 要素数": report["feature_count"]})
+        confirmed = run.manifest.with_name("confirmed-plan.json")
+        _write(confirmed, {"schema_version": 1, "run_id": run.run_id, **preview})
+        artifacts.append({"label": "已确认方案与输入证据", "path": str(confirmed)})
+        artifacts.append({"label": "运行清单", "path": str(run.manifest)})
+        reused = sum(node.status == "reused" for node in run.nodes)
+        result = {"task": vector_plan.TASK, "title": vector_plan.TITLE, "artifacts": artifacts,
+                  "metrics": metrics, "reused": reused}
+        return result, f"矢量工具链已完成，共 {len(run.outputs)} 项分析成果，复用 {reused} 个已校验节点。", published
 
     def _execute_revision(self, s, rev, proposal):
         from geopilot.agent.project_source import prepare_source
@@ -923,12 +1260,18 @@ def run(args):
     try:
         if not 1024 <= args.port <= 65535:
             raise ValueError("端口应为 1024–65535。")
-        service = LocalAgent(args.workspace, qgis_root=args.qgis_root, model=args.model,
-                             demo_generator=args.demo_generator)
+        workspace = args.workspace
+        model_profile_dir = None
+        if workspace is None:
+            workspace = Path.cwd() / "outputs"
+            model_profile_dir = (Path.home() / "gp-agent").resolve() / ".model-profile"
+        service = LocalAgent(workspace, qgis_root=args.qgis_root, model=args.model,
+                             demo_generator=args.demo_generator, model_profile_dir=model_profile_dir)
         try:
             with make_server(args.port, service) as server:
                 url = f"http://127.0.0.1:{server.server_port}/"
                 print(f"GeoPilot {__version__} | {url} | model: {args.model}", flush=True)
+                print(f"成果工作区 {service.workspace}", flush=True)
                 if args.open:
                     import webbrowser
                     webbrowser.open(url)

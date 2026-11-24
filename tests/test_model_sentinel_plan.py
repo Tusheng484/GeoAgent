@@ -1,0 +1,90 @@
+"""Model authority and schema tests for the Sentinel browser graph."""
+import copy
+import json
+from pathlib import Path
+from unittest import TestCase
+
+from geopilot.agent import sentinel_plan
+from geopilot.agent.providers import ModelPlanner
+
+
+PROMPT = "比较两期 Sentinel-2，按各期 SCL 掩膜后统计地块 NDVI 差值，变化阈值 0.25，覆盖率低于 70% 标记"
+
+
+def graph(layers, *, threshold=0.25, cutoff=0.70):
+    by_label = {x["label"]: x for x in layers}
+    early, late = sorted((row for row in layers if row["geometry"] == "spectral_stack"), key=lambda row: row["date"])
+    early_mask = next(row for row in layers if row["geometry"] == "scl" and row["pair"] == early["pair"])
+    late_mask = next(row for row in layers if row["geometry"] == "scl" and row["pair"] == late["pair"])
+    parcel = by_label["Parcels"]
+    field = next(f["id"] for f in parcel["fields"] if f["label"] == "parcel_id")
+    return {"steps": [
+        {"id": "parcel", "operation": "parcel_coverage", "inputs": {"delta": "change", "study_area": by_label["Study area"]["id"], "parcels": parcel["id"]},
+         "params": {"id_field": field, "low_coverage_below": cutoff}},
+        {"id": "late", "operation": "scl_ndvi", "inputs": {"reflectance": late["id"], "scl": late_mask["id"]}, "params": {"red_band": 2, "nir_band": 1}},
+        {"id": "change", "operation": "paired_delta", "inputs": {"later": "late", "earlier": "early"}, "params": {"threshold": threshold}},
+        {"id": "early", "operation": "scl_ndvi", "inputs": {"reflectance": early["id"], "scl": early_mask["id"]}, "params": {"red_band": 1, "nir_band": 2}},
+    ], "outputs": ["change", "parcel"]}
+
+
+class SentinelPlanningTests(TestCase):
+    def setUp(self):
+        def make(id, label, kind, **kw):
+            return sentinel_plan.Asset(id, label, kind, Path("/private_numeric_geodata") / (id + ".tif"),
+                                       "EPSG:32650", (42,), **kw)
+        self.assets = {a.id: a for a in (
+            make("poly_001", "Study area", "polygon"),
+            make("poly_002", "Parcels", "polygon", fields=(("f01", "parcel_id"), ("f02", "fake_secret"))),
+            make("s2_003", "Synthetic early B04/B08", "spectral_stack", bands=(("B04", (1,)), ("B08", (2,))),
+                 date="2024-06-01T03:00:00Z", pair="pair_01"),
+            make("s2_004", "Synthetic early SCL", "scl", date="2024-06-01T03:00:00Z", pair="pair_01"),
+            make("s2_005", "Synthetic late B08/B04", "spectral_stack", bands=(("B04", (2,)), ("B08", (1,))),
+                 date="2024-07-01T03:00:00Z", pair="pair_02"),
+            make("s2_006", "Synthetic late SCL", "scl", date="2024-07-01T03:00:00Z", pair="pair_02"),
+        )}
+        self.rows = sentinel_plan.evidence(self.assets, local=True)
+
+    def test_model_output_drives_sources_bands_and_thresholds(self):
+        captured = []
+        selected = graph(self.rows, threshold=0.32, cutoff=0.61)
+
+        def backend(messages):
+            captured.append(json.loads(messages[1]["content"]))
+            return json.dumps(selected)
+        model = ModelPlanner(backend, forbidden_text=("fake_secret",))
+        result = model.propose_sentinel([PROMPT], self.assets)
+        plan = sentinel_plan.compile_plan(result, self.assets)
+        self.assertEqual((plan.threshold, plan.cutoff), (0.32, 0.61))
+        self.assertEqual((plan.a.red_band, plan.a.nir_band, plan.b.red_band, plan.b.nir_band), (1, 2, 2, 1))
+        self.assertEqual((plan.a.scl.name, plan.b.scl.name, plan.id_field), ("s2_004.tif", "s2_006.tif", "parcel_id"))
+        self.assertEqual([step["id"] for step in plan.graph["steps"]], ["early", "late", "change", "parcel"])
+        wire = json.dumps(captured[0])
+        for sensitive in ("private_numeric_geodata", "fake_secret", "s2_003.tif", "source_sha256"):
+            self.assertNotIn(sensitive, wire)
+
+    def test_rejects_reversed_date_mismatched_scl_bad_band_unsafe_parameters_and_disconnected_outputs(self):
+        source = graph(self.rows)
+        cases = (
+            (1, "inputs", "scl", "s2_004"), (1, "params", "red_band", 1),
+            (2, "inputs", "later", "early"), (0, "inputs", "delta", "early"),
+            (0, "params", "id_field", "private-field"), (0, "params", "low_coverage_below", True),
+            (2, "params", "threshold", 0), (1, "params", "path", "C:/private/output.tif"),
+        )
+        for n, key, port, value in cases:
+            with self.subTest(port=port, value=value):
+                edited = copy.deepcopy(source)
+                edited["steps"][n][key][port] = value
+                with self.assertRaises(ValueError):
+                    sentinel_plan.compile_plan(edited, self.assets)
+        rev = copy.deepcopy(source)
+        rev["steps"][2]["inputs"] = {"earlier": "late", "later": "early"}
+        with self.assertRaisesRegex(ValueError, "晚期减早期"):
+            sentinel_plan.compile_plan(rev, self.assets)
+        invalid = source | {"outputs": ["change", "early"]}
+        with self.assertRaises(ValueError):
+            sentinel_plan.compile_plan(invalid, self.assets)
+
+    def test_missing_catalog_evidence_is_local(self):
+        partial = {k: a for k, a in self.assets.items() if k != "s2_006"}
+        self.assertIn("没有找到两个日期", sentinel_plan.missing(partial))
+        self.assertIsNone(sentinel_plan.missing(self.assets))
