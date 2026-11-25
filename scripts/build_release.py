@@ -22,8 +22,9 @@ def package_portable(root: Path, output: Path) -> Path:
     """A ZIP with the whole browser runtime, and no machine data or secrets."""
     fixed = ["launch_agent.cmd", "START_HERE.md", "docs/browser-agent-guide.md",
              "docs/browser-agent-design.md", "docs/browser-agent-acceptance.md", "docs/remote-sensing.md",
+             "docs/sentinel-parcel-acceptance-fixture.md",
              "scripts/demo_agent_project.py", "scripts/demo_remote_sensing.py", "scripts/verify_model_api.py",
-             "examples/suitability/generate.py"]
+             "scripts/demo_sentinel_parcels.py", "examples/suitability/generate.py"]
     paths = [root / rel for rel in fixed]
     paths.extend(p for p in (root / "src/geopilot").rglob("*")
                  if p.is_file() and p.suffix in {".py", ".html", ".css", ".js"}
@@ -39,8 +40,6 @@ def package_portable(root: Path, output: Path) -> Path:
         if archive.testzip() is not None or set(archive.namelist()) != {p.relative_to(root).as_posix() for p in paths}:
             raise ValueError("Portable release integrity check failed")
     return output
-
-
 
 
 def build_release(root: Path, destination: Path) -> None:
@@ -78,6 +77,8 @@ def build_release(root: Path, destination: Path) -> None:
             names = set(archive.namelist())
             if (archive.testzip() is not None or not {
                 "geopilot/cli.py", "geopilot/remote_sensing_cli.py",
+                "geopilot/imagery_cli.py", "geopilot/tools/imagery.py", "geopilot/agent/imagery_plan.py",
+                "geopilot/remote_sensing/_imagery_worker.py",
                 "geopilot/web.py", "geopilot/web_assets/index.html",
                 "geopilot/web_assets/app.js", "geopilot/web_assets/style.css",
                 "geopilot/agent/dialogue.py", "geopilot/agent/providers.py", "geopilot/agent/model_store.py",

@@ -20,17 +20,18 @@ flowchart TD
     Runtime -->|版本、成果与质量报告| Revision
 ```
 
-| 模块 | 职责 | 接入阶段 |
-| --- | --- | --- |
-| `domain` | 表示数据、引用、节点、工作流和执行前的结构校验 | 已有工作流骨架，M1 扩展契约 |
-| `agent` | 确定目标与图层绑定，生成或修改工作流，解释结果 | 已有固定模板与修订预演，M1–M2 接入模型与真实缓存 |
-| `tools` | 维护逻辑操作白名单，将参数映射给 `qgis_process` 或 QGIS MCP | M0–M1 |
-| `execution` | 按拓扑序运行、分配暂存路径、记载节点事件并决定缓存命中 | M1–M3 |
-| `validation` | 校验 CRS、空间单位、输入几何、栅格属性和输出约束 | M1 建立前置检查，M3 完成发布校验 |
-| `storage` | 保存版本、产物、输入快照、数据血缘及发布状态 | M2–M3 |
-| `apps/qgis_plugin` | 采集项目上下文，展示任务、结果、质量报告和历史版本 | M4 |
+| 模块 | 职责 |
+| --- | --- |
+| `domain` | 表示数据、引用、节点和工作流 |
+| `agent` | 识别意图、绑定图层、生成或修订工作流，并解释结果 |
+| `tools` | 维护受支持的操作，将参数映射给 QGIS 和影像处理工具 |
+| `execution` | 按拓扑序编排节点，记录运行清单，核对可复用的缓存 |
+| `validation` | 校验 CRS、空间单位、输入几何、栅格属性和输出约束 |
+| `storage` | 保存选址修订、产物引用、数据血缘及发布状态 |
+| `web` 与 `web_assets` | 管理本地浏览器会话、方案确认、后台作业和成果 |
+| `apps/qgis_plugin` | 绑定保存的工程，发起选址和修订，查看质量报告及历史 |
 
-运行时与 QGIS Desktop 使用独立 Python 环境。桌面项目读取和成果加载走 MCP，GIS 批处理走 `qgis_process`。QGIS 插件操作 `QgsProject` 和图层对象时切回主线程。独立 Python 的 CLI 保持可用，便于重放、测试和故障定位。运行时采用普通 Python 编排起步，保留适配 LangGraph 检查点与人工确认的边界，在 M2 依据恢复需求验证后决定是否引入。模型通过 OpenAI-compatible 接口提交结构化意图，算法实现由已注册工具提供。
+运行时与 QGIS Desktop 可使用独立 Python 环境。QGIS 侧栏在主线程读取当前工程、绑定图层和加载成果，通过受信的本地 CLI 提交后台分析。GIS 批处理调用 QGIS Processing 或 QGIS 安装内的 GDAL。可选的 MCP 桌面桥接提供工程读取和成果加载。模型通过兼容 OpenAI 的接口提交结构化意图，本机 Python 调度器校验输入和确认后调用已注册的工具。
 
 浏览器工作台由 `geopilot.web` 提供回环 HTTP 会话、方案预览和异步作业接口。操作经人工确认后进入同一工作流检查和 QGIS 调度。Sentinel-2 地块任务由 QGIS 安装内的 GDAL 分窗执行。模型问答与分析响应见[浏览器模型与 QGIS 工具架构](model-tool-composition.md)。
 

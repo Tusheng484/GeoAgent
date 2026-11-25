@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -26,10 +27,97 @@ class EngineeringConversationTest(TestCase):
         self.assertEqual({field["key"] for field in response["fields"]},
                          {"path_a", "path_b", "red_a", "nir_a", "red_b", "nir_b", "threshold", "mask_confirmed"})
 
+    def test_online_imagery_search_selects_catalog_ids_before_confirming(self):
+        from geopilot.tools.imagery import Scene
+
+        early = Scene("early", "2023-10-16T03:08:32Z", 1, 32650, {})
+        late = Scene("late", "2024-10-15T03:08:32Z", 2, 32650, {})
+        form = self.send("搜索武汉东湖 2023 和 2024 年 10 月 Sentinel-2 影像，云量低于 20%，比较 NDWI/NDVI")
+        self.assertEqual(form["state"], "clarify")
+        fields = {field["key"]: field.get("value") for field in form["fields"]}
+        self.assertEqual(fields["start_a"], "2023-10-01")
+        self.assertEqual(fields["end_b"], "2024-10-31")
+        with patch("geopilot.tools.imagery.search_imagery", side_effect=([early], [late])) as search:
+            choice = self.send(options={"task_fields": fields})
+        self.assertEqual(search.call_count, 2)
+        self.assertEqual(choice["state"], "clarify")
+        selected = {field["key"]: field.get("value") for field in choice["fields"]}
+        with patch("geopilot.tools.imagery.prepare_imagery") as prepare:
+            forged = self.send(options={"task_fields": {**selected, "scene_a": "external"}})
+            self.assertEqual(forged["state"], "clarify")
+            preview = self.send(options={"task_fields": selected})
+            self.assertEqual(preview["state"], "preview")
+            self.assertIn("early", preview["plan"]["details"]["A 期"])
+            with self.assertRaises(ValueError):
+                self.agent.execute({"session_id": self.sid, "proposal_id": preview["proposal_id"], "confirmation": False})
+            prepare.assert_not_called()
+
+    def test_model_place_and_years_build_a_reviewable_plan_without_manual_inputs(self):
+        from geopilot.agent.providers import ModelPlanner
+        from geopilot.tools.imagery import Scene
+
+        session = self.agent.session(self.sid)
+        session.model_enabled = True
+        session.planner = ModelPlanner(lambda _: '{"place":"武汉市东湖","years":[2024,2023],"month":10}')
+        early = Scene("S2A_T50RKU_20231001T010000_L2A", "2023-10-01T01:00:00Z", 1, 32650, {})
+        late = Scene("S2A_T50RKU_20241001T010000_L2A", "2024-10-01T01:00:00Z", 2, 32650, {})
+        with patch("geopilot.tools.imagery.search_imagery", side_effect=([early], [late])) as search:
+            result = self.send("看看武汉东湖 2023 年和 2024 年 10 月的植被变化")
+        self.assertEqual(result["state"], "preview", result)
+        self.assertEqual(search.call_args_list[0].args[1:3], ("2023-10-01", "2023-10-31"))
+        self.assertEqual(search.call_args_list[1].args[1:3], ("2024-10-01", "2024-10-31"))
+        self.assertIn(late.id, result["plan"]["details"]["B 期"])
+
     def test_unsupported_remote_method_does_not_fall_through_to_ndvi(self):
         response = self.send("用 NDVI 自动提取城市扩张")
-        self.assertEqual(response["state"], "guide")
+        self.assertEqual(response["state"], "clarify")
         self.assertNotIn("proposal_id", response)
+
+    def test_model_participates_in_form_and_cancel_replies_without_seeing_form_values(self):
+        from geopilot.agent.providers import ModelPlanner
+
+        requests = []
+
+        def model(messages):
+            request = json.loads(messages[1]["content"])
+            requests.append(request)
+            return json.dumps({"answer": "这是根据当前状态给出的说明。"})
+
+        session = self.agent.session(self.sid)
+        session.model_enabled = True
+        session.planner = ModelPlanner(model)
+        form = self.send("比较两期 NDVI 变化")
+        self.assertEqual(form["assistant_note"], "这是根据当前状态给出的说明。")
+        private_path = str(self.root / "private.tif")
+        edit = self.send(options={"task_fields": {"path_a": private_path}})
+        self.assertIn("assistant_note", edit)
+        cancelled = self.send("取消")
+        self.assertEqual(cancelled["action"], "cancel")
+        self.assertIn("assistant_note", cancelled)
+        self.assertEqual([r["outcome"]["state"] for r in requests], ["clarify", "clarify", "guide"])
+        self.assertNotIn("private.tif", json.dumps(requests))
+
+    def test_model_can_resolve_urban_growth_context_without_overriding_an_explicit_negation(self):
+        from geopilot.agent.providers import ModelPlanner
+
+        session = self.agent.session(self.sid)
+        session.model_enabled = True
+        clause = "只比较两期 NDVI"
+
+        def model(messages):
+            request = json.loads(messages[1]["content"])
+            return json.dumps({"request": clause} if "review_reason" in request else {"answer": "请核对影像掩膜。"})
+
+        session.planner = ModelPlanner(model)
+        self.assertEqual(self.send("先不做城市扩张提取，" + clause)["task"], "ndvi_change")
+        clause = "不要比较两期 NDVI"
+        declined = self.send("城市扩张提取先搁置，" + clause)
+        self.assertNotIn("task", declined)
+        self.assertNotIn("proposal_id", declined)
+        clause = "比较两期 NDVI 可以吗"
+        question = self.send("我在调研城市扩张，" + clause + "？")
+        self.assertNotIn("task", question)
+        self.assertNotIn("proposal_id", question)
 
     def test_single_scene_ndvi_has_no_second_scene_or_change_threshold(self):
         response = self.send("为一景影像计算 NDVI")

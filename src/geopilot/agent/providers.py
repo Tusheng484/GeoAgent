@@ -11,6 +11,7 @@ import subprocess
 import threading
 import time
 from typing import Any
+import unicodedata
 from urllib.parse import urlsplit, urlunsplit
 
 from geopilot.agent.dialogue import Dialogue
@@ -27,7 +28,7 @@ _API_TIMEOUT_SECONDS = 30.0
 # are used to build a message; this also blocks common pasted non-prose inputs.
 _PATH_OR_URL = re.compile(
     r"(?i)(?:[a-z][a-z0-9+.-]*://|[a-z]:[\\/]|\\{2}|"
-    r"(?:^|[\s：:\"'“‘（(])(?:~?[\\/]|\.\.?[\\/])|"
+    r"(?:^|[\s：:\"'“‘（(])(?:~?[\\/]|\.\.?[\\/])(?=\S)|"
     r"[\w.-]+[\\/][\w.-]+|[\w.-]+\.(?:gpkg|shp|tiff?|geojson|qgz|qgs|sqlite|gdb|csv|json)\b)"
 )
 _PRIVATE_TEXT = re.compile(
@@ -37,6 +38,12 @@ _PRIVATE_TEXT = re.compile(
     r"\b(?:sk-[\w-]{8,}|gh[pousr]_[\w-]{8,}|github_pat_[\w-]{8,}|AKIA[A-Z0-9]{16})\b|"
     r'"\s*(?:coordinates|features|geometry)\s*"\s*:|'
     r"(?:^|\n)\s*(?:import\s+\w+|from\s+\w+\s+import\s+|def\s+\w+\s*\())"
+)
+_GIS_TERM = r"(?:B(?:0[1-9]|1[0-2]|8A)|SCL|NDVI|NDWI|MNDWI|NDBI|RGB|NIR|SWIR|COG|GEOTIFF|STAC|WMS|WFS|WMTS|DEM|DSM|DTM)"
+_ISO_DATE = r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)?"
+_GIS_SLASH = re.compile(
+    rf"(?<![A-Z0-9_./\\:-])(?:{_GIS_TERM}(?:/{_GIS_TERM})+|{_ISO_DATE}/{_ISO_DATE}|(?:19|20)\d{{2}}/(?:19|20)\d{{2}}|m/s|km/h)"
+    r"(?![A-Z0-9_./\\:-])", re.I,
 )
 _QUESTION = {
     "slope": "请明确坡度需严格小于多少度",
@@ -70,6 +77,7 @@ _MODEL_CHECK_TEXT = (
     "within 500 metres of major roads, and exclude existing developed land."
 )
 _MODEL_CHECK_PLAN = {"action": "init", "slope": 15.0, "road": 500.0, "exclude_built": True}
+_OUTCOME_SYSTEM = """Write a brief GeoPilot reply in the user's language from the supplied local outcome. Return exactly {"answer":"..."}. A preview awaits confirmation; a clarification requests input; a cancellation abandons the pending plan; a succeeded or failed state records an actual job outcome. Explain the relevant next step or interpret the verified metrics. Do not repeat generic status, infer unstated results, claim actions ran in a preview, or change any inputs or task state. Never return links, paths or code."""
 
 
 class ProviderError(ValueError):
@@ -160,18 +168,21 @@ class ModelPlanner:
             self._has_baseline = None
 
     def _safe_prose(self, text: str) -> bool:
-        return not (_PATH_OR_URL.search(text) or _PRIVATE_TEXT.search(text) or
+        normalized = unicodedata.normalize("NFKC", text)
+        # Classify GIS notation without changing what the model receives.
+        return not (_PATH_OR_URL.search(_GIS_SLASH.sub("GIS", normalized)) or _PRIVATE_TEXT.search(normalized) or
                     any(secret in text for secret in self._forbidden) or
                     any((ord(char) < 32 and char not in "\t\r\n") or 0xD800 <= ord(char) <= 0xDFFF
                         for char in text))
 
-    def _check_turns(self, turns):
+    def validate_turns(self, turns):
         if not 1 <= len(turns) <= _MAX_TURNS:
             raise ProviderError("方案需要 1–3 条当前任务指令")
         for turn in turns:
-            if (type(turn) is not str or not turn.strip() or len(turn) > _MAX_TEXT
-                    or not self._safe_prose(re.sub(r"(?i)(?<![A-Z0-9])B04/B08(?![A-Z0-9])", "B04、B08", turn))):
-                raise ProviderError("请输入自然语言任务，不要粘贴路径、链接、密钥、源代码或数据")
+            if type(turn) is not str or not turn.strip() or len(turn) > _MAX_TEXT:
+                raise ProviderError(f"每条任务指令需为 1–{_MAX_TEXT} 字。")
+            if not self._safe_prose(turn):
+                raise ProviderError("任务包含路径、链接、凭据或粘贴内容。请使用图层名或编号，在本机表单绑定文件。")
 
     def _tool_graph(self, system, request):
         payload = json.dumps(request, ensure_ascii=False)
@@ -183,20 +194,23 @@ class ModelPlanner:
                 {"role": "user", "content": payload},
             ]), _MAX_RESULT)
 
-    def propose_vector(self, turns, inventory, sources, *, recent_result=None, active_task=None,
-                       correct_unknown_reference=False):
+    def propose_vector(self, turns, inventory, sources, *, recent_result=None, active_task=None, previous_graph=None,
+                       correct_unknown_reference=False, review_reason=None):
         from geopilot.agent import vector_plan
 
-        self._check_turns(turns)
+        self.validate_turns(turns)
         metadata = vector_plan.evidence(sources, self._safe_prose)
         request = vector_plan.model_request(turns, inventory, metadata, vector_plan.reviewed_rasters(inventory),
-                                            self._safe_prose, recent_result, active_task)
+                                            self._safe_prose, recent_result, active_task, previous_graph)
         if correct_unknown_reference:
             request["correct_unknown_reference"] = True
-        result = self._tool_graph(vector_plan.SYSTEM, request)
+        if review_reason is not None:
+            request["review_reason"] = review_reason
+        result = self._tool_graph(vector_plan.INTENT_REVIEW_SYSTEM if review_reason else vector_plan.SYSTEM, request)
         for key in ("answer", "question"):
             if key in result and (type(result[key]) is not str or not result[key].strip()
                                   or len(result[key]) > 1400
+                                  or (review_reason and not self._safe_prose(result[key]))
                                   or _PRIVATE_TEXT.search(result[key])
                                   or any(secret in result[key] for secret in self._forbidden)
                                   or any((ord(char) < 32 and char not in "\t\r\n") or 0xD800 <= ord(char) <= 0xDFFF
@@ -204,15 +218,33 @@ class ModelPlanner:
                 raise ProviderError("模型没有返回可显示的 GIS 答复，请换一种说法重试。")
         return result, {row["id"]: row["label"] for row in metadata}
 
+    def describe_outcome(self, text, outcome):
+        request = {"outcome": outcome}
+        if text.strip() and len(text) <= _MAX_TEXT and self._safe_prose(text):
+            request["user_turns"] = (text.strip(),)
+        result = self._tool_graph(_OUTCOME_SYSTEM, request)
+        if (set(result) != {"answer"} or type(result["answer"]) is not str
+                or not result["answer"].strip() or len(result["answer"]) > 500
+                or not self._safe_prose(result["answer"])):
+            raise ProviderError("模型未返回可显示的本轮说明")
+        return result["answer"].strip()
+
     def propose_sentinel(self, turns, assets, previous_graph=None, qa=None):
         from geopilot.agent import sentinel_plan
 
-        self._check_turns(turns)
+        self.validate_turns(turns)
         return self._tool_graph(sentinel_plan.SYSTEM, {
             "user_turns": turns, "layers": sentinel_plan.evidence(assets, self._safe_prose),
             "tools": sentinel_plan.TOOLS, "previous_graph": previous_graph,
             "prior_aggregate_qa": qa,
         })
+
+    def propose_imagery(self, turns):
+        from datetime import date
+        from geopilot.agent import imagery_plan
+
+        self.validate_turns(turns)
+        return self._tool_graph(imagery_plan.SYSTEM, {"user_turns": turns, "current_year": date.today().year})
 
     def propose(self, text: str, *, has_baseline: bool) -> dict:
         if type(has_baseline) is not bool:

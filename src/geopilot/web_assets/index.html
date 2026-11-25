@@ -25,6 +25,8 @@
         <button class="suggestion" type="button" data-prompt="矢量工具">矢量工具</button>
         <button class="suggestion" type="button" data-prompt="从 DEM 生成坡度栅格">地形分析</button>
         <button class="suggestion" type="button" data-prompt="遥感任务">遥感影像</button>
+        <button class="suggestion" type="button" id="upload-files">上传空间数据</button>
+        <input type="file" id="data-files" accept=".geojson,.gpkg,.tif,.tiff" multiple hidden>
         <button class="suggestion" type="button" data-suitability-prompt="筛选坡度小于15°、距主要道路500米以内、排除已建区的候选地块">空间选址</button>
       </nav>
       <details class="settings" id="project-settings">
@@ -32,6 +34,7 @@
         <form id="project-form">
           <label for="qgis-root">QGIS 安装目录</label>
           <input id="qgis-root" autocomplete="off" spellcheck="false" placeholder="D:\software\QGIS">
+          <button type="button" class="button button-secondary wide" id="connect-qgis">检查并连接 QGIS</button>
           <label for="project-path">QGIS 工程文件</label>
           <input id="project-path" autocomplete="off" spellcheck="false" placeholder="本机 .qgz 或 .qgs 绝对路径">
           <button type="submit" class="button button-primary wide" id="load-project">加载工程</button>
@@ -80,6 +83,7 @@
               <button type="button" class="button button-secondary" id="cancel-forget-model">取消</button>
             </div>
           </div>
+          <button type="button" class="button button-primary wide" id="activate-model" hidden>应用到当前对话</button>
         </section>
       </details>
         <details class="settings" id="project-layers" hidden>
@@ -111,10 +115,14 @@
               <div class="welcome-mark" aria-hidden="true"><span></span><span></span><span></span></div>
               <h2 id="welcome-title">我是 GeoPilot，你的 GIS 分析助手</h2>
               <p>可以问我图层特征、坐标系或分析方法，也可以描述目标，让我准备可确认的 QGIS 方案。</p>
+              <div class="guide-actions" aria-label="开始使用">
+                <button class="button button-secondary" type="button" id="setup-qgis">连接本地 QGIS</button>
+                <button class="button button-secondary" type="button" id="setup-model">接入模型 API</button>
+              </div>
               <div class="starters" aria-label="任务示例">
                 <button class="suggestion starter" type="button" data-prompt="检查 QGIS 工程图层"><strong>检查工程图层</strong><span>核对数据源、类型与坐标系</span></button>
                 <button class="suggestion starter" type="button" data-prompt="给道路做 300 米缓冲"><strong>做道路缓冲</strong><span>按距离生成缓冲区</span></button>
-                <button class="suggestion starter remote-starter" type="button" data-prompt="比较两期影像的 NDVI 变化"><strong>比较双期 NDVI</strong><span>核对波段、像元网格与有效观测</span></button>
+                <button class="suggestion starter remote-starter" type="button" data-prompt="看看武汉东湖 2023 年和 2024 年 10 月的卫星影像有什么变化"><strong>看武汉东湖两年变化</strong><span>检索公开 Sentinel-2 影像并比较</span></button>
               </div>
               <button class="suggestion catalog-link" type="button" data-prompt="任务目录">查看任务目录</button>
             </section>

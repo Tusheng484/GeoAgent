@@ -84,6 +84,18 @@ class ModelPlannerTests(unittest.TestCase):
             with self.subTest(unsafe=repr(unsafe)), self.assertRaises(ProviderError):
                 planner.propose(unsafe, has_baseline=True)
 
+    def test_model_accepts_gis_slash_notation_and_keeps_path_checks(self):
+        sent = []
+        planner = ModelPlanner(lambda messages: sent.append(json.loads(messages[1]["content"])) or '{"answer":"可比较"}')
+        prompt = "请解释 B02/B03/B04/B08/B11/B12/SCL、NDVI/NDWI，比较 2023/2024；日期 2023-10-01/2023-10-31，单位 m/s。"
+        self.assertEqual(planner.propose_vector((prompt,), {}, {})[0], {"answer": "可比较"})
+        self.assertEqual(sent[0]["user_turns"], [prompt])
+        for unsafe in ("Ｂ０４／Ｂ０８／private", "/B04/B08", "B04/B08.tif", "NDVI/NDWI/private",
+                       "D：／private／data.tif", "B04/B08 https://private.example"):
+            with self.subTest(unsafe=unsafe), self.assertRaises(ProviderError):
+                planner.propose_vector((unsafe,), {}, {})
+        self.assertEqual(len(sent), 1)
+
     def test_bad_or_baseline_mismatched_model_output_is_rejected(self):
         for raw in (
             '["apply"]', '{"action":"apply"}', '{"action":"apply","road":-5}',

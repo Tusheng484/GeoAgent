@@ -96,6 +96,51 @@ class BrowserAgentAcceptance(TestCase):
             sleep(0.25)
         self.fail("GeoPilot did not finish the local job")
 
+    def test_uploaded_batch_is_planned_from_metadata_and_processed_locally(self):
+        from geopilot.agent.providers import ModelPlanner
+
+        sid = self._post("session", {"standalone": True})["session_id"]
+        session = self.service.session(sid)
+        seen = []
+
+        def model(messages):
+            metadata = json.loads(messages[1]["content"])
+            seen.append(metadata)
+            if "outcome" in metadata:
+                return json.dumps({"answer": "可在成果面板查看道路缓冲。"})
+            road = next(layer["id"] for layer in metadata["layers"] if layer["geometry"] == "line")
+            return json.dumps({"steps": [{"id": "zone", "operation": "buffer", "inputs": {"input": road},
+                                          "params": {"distance_m": 300}}], "outputs": ["zone"]})
+
+        session.planner, session.model_enabled = ModelPlanner(model), True
+        sources = {"道路.geojson": {"type": "LineString", "coordinates": [[114.37, 30.53], [114.40, 30.56]]},
+                   "研究区.geojson": {"type": "Polygon", "coordinates": [[[114.36, 30.52], [114.41, 30.52],
+                                                                          [114.41, 30.57], [114.36, 30.57], [114.36, 30.52]]]}}
+        ids = []
+        for name, geometry in sources.items():
+            body = json.dumps({"type": "FeatureCollection", "features": [{"type": "Feature", "geometry": geometry,
+                                "properties": {"label": "private-row-value"}}]}).encode()
+            query = urlencode({"session_id": sid, "name": name})
+            headers = {"Content-Type": "application/octet-stream", "Origin": self.origin, "X-GeoPilot-Token": self.token}
+            code, _, raw = self._request("POST", "/api/v1/upload?" + query, body, headers)
+            self.assertEqual(code, 200, raw)
+            ids.append(json.loads(raw)["upload_id"])
+        imported = self._post("attach-uploads", {"session_id": sid, "upload_ids": ids})
+        self.assertEqual(imported["working_crs"], "EPSG:32650")
+        self.assertEqual({(row["geometry"], row["problem"]) for row in imported["layers"]}, {("line", None), ("polygon", None)})
+        preview = self._post("message", {"session_id": sid, "text": "给上传的道路做 300 米缓冲"})
+        self.assertEqual(preview["state"], "preview", preview)
+        self.assertEqual({row["label"] for row in seen[0]["layers"]}, {"道路", "研究区"})
+        self.assertNotIn("private-row-value", json.dumps(seen))
+        self.assertNotIn(str(self.workspace), json.dumps(seen, ensure_ascii=False))
+        job = self._post("execute", {"session_id": sid, "proposal_id": preview["proposal_id"], "confirmation": True})
+        result = self._wait_for_job(sid, job["job_id"])
+        self.assertEqual(result["task"], "vector_plan")
+        self.assertEqual(self.service.job(sid, job["job_id"])["assistant_note"], "可在成果面板查看道路缓冲。")
+        self.assertNotIn("private-row-value", json.dumps(seen))
+        self.assertNotIn(str(self.workspace), json.dumps(seen, ensure_ascii=False))
+        self.assertTrue(any(Path(row["path"]).suffix == ".gpkg" and Path(row["path"]).is_file() for row in result["artifacts"]))
+
     def test_mocked_model_composes_a_real_qgis_chain_and_reuses_prior_geometry(self):
         from geopilot.agent.providers import ModelPlanner, OpenAIModelBackend, configure_api_model
         from tests.test_model_vector_plan import COMPOUND, chain, step
@@ -109,8 +154,10 @@ class BrowserAgentAcceptance(TestCase):
             self.assertEqual(wire["model"], "synthetic-planner")
             request = json.loads(wire["messages"][1]["content"])
             requests.append(request)
-            handles = {layer["label"]: layer["id"] for layer in request["layers"]}
-            if request["user_turns"][-1] == COMPOUND:
+            if "outcome" in request:
+                graph = {"answer": "可在成果面板核对几何与面积。"}
+            elif request["user_turns"][-1] == COMPOUND:
+                handles = {layer["label"]: layer["id"] for layer in request["layers"]}
                 graph = chain(handles["roads"], handles["study_area"])
             else:
                 self.assertTrue(any(row.get("previous_result") for row in request["layers"]))
@@ -178,7 +225,10 @@ class BrowserAgentAcceptance(TestCase):
             "session_id": sid, "proposal_id": stale["proposal_id"], "confirmation": True,
         })["job_id"], expected="failed")
         self.assertIn("已变更", failed["message"])
-        self.assertEqual(len(list((session.workspace / "tasks" / "runs").iterdir())), 3)
+        runs = session.workspace / "tasks" / "runs"
+        self.assertEqual(len(list(runs.glob("*/*/run.json"))), 3)
+        self.assertEqual(len(list((runs / "summarize-area").glob("*/statistics/area_statistics.json"))), 1)
+        self.assertEqual(len(list((runs / "vector-chain").glob("*/statistics/area_statistics.json"))), 2)
 
     def test_model_sentinel_parcels_real_qgis_stale_gate_and_cutoff_reuse(self):
         import csv
@@ -199,6 +249,8 @@ class BrowserAgentAcceptance(TestCase):
         def model(messages):
             request = json.loads(messages[1]["content"])
             requests.append(request)
+            if "outcome" in request:
+                return json.dumps({"answer": "可在当前卡片核对地块覆盖口径。"})
             if request.get("recent_result"):
                 return json.dumps({"answer": "覆盖率以共同有效像元为分子。"})
             cutoff = 0.50 if request["user_turns"][-1].startswith("把") else 0.70
@@ -233,6 +285,8 @@ class BrowserAgentAcceptance(TestCase):
         self.assertEqual((south["id"], south["coverage"], south["low_coverage"], south["mean_delta"]), ("S", 1.00, False, 0.125))
         files = {item["label"]: Path(item["path"]) for item in result["artifacts"]}
         self.assertTrue(all(path.is_file() for path in files.values()))
+        self.assertEqual(files["地块覆盖 CSV"].with_suffix(".json"), files["地块覆盖与变化 JSON"])
+        self.assertRegex(files["地块覆盖 CSV"].parent.name, r"^\d{8}T\d{6}Z-\d{8}-\d{8}-ndvi-parcels-")
         with files["地块覆盖 CSV"].open(encoding="utf-8-sig", newline="") as stream:
             self.assertEqual([row["parcel_id"] for row in csv.DictReader(stream)], ["N", "S"])
         first_delta = _sha(files["NDVI 差值 GeoTIFF"])
@@ -243,19 +297,26 @@ class BrowserAgentAcceptance(TestCase):
         recent = requests[-1]["recent_result"]
         self.assertEqual(recent["parcel_coverage"], {"total": 2, "assessed": 2, "below_cutoff": 1, "no_grid": 0})
         self.assertEqual(recent["pixel_classes"], {"increase": 3, "stable": 5, "decrease": 1})
+        terse = self._post("message", {"session_id": sid, "text": "那覆盖率是多少？"})
+        self.assertEqual(terse["state"], "guide")
+        self.assertEqual(requests[-1]["recent_result"], recent)
+        self.assertEqual(self._post("message", {"session_id": sid, "text": "取消"})["action"], "cancel")
 
-        revise = self._post("message", {"session_id": sid, "text": "把低覆盖率改为 50%"})
+        request_count = len(requests)
+        revise = self._post("message", {"session_id": sid, "text": "将覆盖阈值从 70% 改为 50%"})
         self.assertEqual(revise["state"], "preview", revise)
         self.assertIn("沿用", revise["plan"]["details"]["执行边界"])
-        self.assertEqual(requests[-1]["prior_aggregate_qa"]["joint_valid"], 9)
-        self.assertNotIn("parcels", requests[-1]["prior_aggregate_qa"])
-        self.assertEqual(requests[-1]["previous_graph"]["outputs"], ["change", "parcel"])
+        self.assertEqual(len(requests), request_count + 1)
+        self.assertEqual(requests[-1]["outcome"]["state"], "preview")
+        self.assertIn("assistant_note", revise)
+        self.assertEqual(revise["plan"]["details"]["低覆盖标记"], "共同有效比例 < 50.0%")
         revised = self._wait_for_job(sid, self._post("execute", {
             "session_id": sid, "proposal_id": revise["proposal_id"], "confirmation": True,
         })["job_id"])
         self.assertIs(revised["parcel_analysis"]["cutoff_reused"], True)
         self.assertIs(revised["parcel_analysis"]["parcels"][0]["low_coverage"], False)
         self.assertEqual(_sha(Path(revised["artifacts"][0]["path"])), first_delta)
+        self.assertIn("coverage-revision", Path(revised["artifacts"][0]["path"]).parent.name)
 
         stale = self._post("message", body)
         changed = fixture / "scene_a.tif"

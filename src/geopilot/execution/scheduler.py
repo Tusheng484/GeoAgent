@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import shutil
 from uuid import uuid4
 
@@ -58,6 +59,10 @@ def _time() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+def dated_run_name(run_id: str) -> str:
+    return f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{run_id}"
+
+
 def _encode(data: object, *, pretty: bool = False) -> str:
     return json.dumps(data, ensure_ascii=False, sort_keys=True, default=str, allow_nan=False,
                       indent=2 if pretty else None, separators=None if pretty else (",", ":"))
@@ -91,6 +96,7 @@ def run_workflow(
     workflow: Workflow, workspace: Path, *, backend: ProcessingBackend | None = None,
     cache: NodeCache | None = None, validator: Validator | None = None,
     cancel: Callable[[], bool] | None = None,
+    run_group: str | None = None,
 ) -> RunResult:
     order = validate_workflow(workflow)
     backend = backend if backend is not None else ProcessingBackend()
@@ -112,8 +118,25 @@ def run_workflow(
     if runs.resolve() != runs:
         raise PreflightError("Unsafe run staging directory (symlink or junction)")
     run_id = uuid4().hex
+    if run_group is not None:
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", run_group):
+            raise PreflightError("Invalid run group")
+        runs /= run_group
+        runs.mkdir(exist_ok=True)
+        if runs.resolve() != runs:
+            raise PreflightError("Unsafe run group directory (symlink or junction)")
+        run_id = dated_run_name(run_id)
     run_dir = runs / run_id
     run_dir.mkdir()
+    report_operations = {"summarize_area", "ndvi_statistics"}
+    statistics = None
+    multiple_area_reports = False
+    if run_group is not None and any(node.operation in report_operations for node in order):
+        statistics = run_dir / "statistics"
+        statistics.mkdir()
+        if statistics.resolve() != statistics:
+            raise PreflightError("Unsafe statistics directory (symlink or junction)")
+        multiple_area_reports = sum(node.operation == "summarize_area" for node in order) > 1
     manifest = run_dir / "run.json"
     records: list[NodeRun] = []
     paths: dict[InputRef, Path] = {}
@@ -191,6 +214,11 @@ def run_workflow(
         port_fingerprints = {port: fingerprints[ref] for port, ref in node.inputs}
         kind = output_kind(node, kinds)
         path = run_dir / (node.id + OUTPUT_SUFFIXES[kind])
+        if statistics is not None and node.operation in report_operations:
+            name = path.name
+            if node.operation == "summarize_area":
+                name = node.id + "_area_statistics.json" if multiple_area_reports else "area_statistics.json"
+            path = statistics / name
         key = node_cache_key(node.operation, algorithm_version="|".join(algorithms),
                              registry_version=registry_version_for(node.operation),
                              parameters=dict(node.parameters), inputs=port_fingerprints,

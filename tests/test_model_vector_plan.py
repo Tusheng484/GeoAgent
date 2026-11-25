@@ -211,6 +211,59 @@ class VectorModelTests(TestCase):
         self.assertEqual(preview["state"], "preview", preview)
         self.assertEqual(preview["plan"]["outputs"][0]["kind"], "line")
 
+    def test_explicit_polygon_as_road_is_reviewed_by_the_model(self):
+        self.start()
+        self.response = {"clarify": "input", "question": "该图层是面。你要缓冲地块边界，还是选择道路线？"}
+        result = self.message("把 src_003（建成区域）当作道路做 300 米缓冲")
+        self.assertEqual(result["state"], "clarify", result)
+        self.assertIn("还是选择道路线", result["message"])
+        self.assertNotIn("proposal_id", result)
+        self.assertEqual(self.model_requests[-1]["review_reason"], "road_geometry")
+
+    def test_model_can_identify_a_supported_clause_without_substituting_the_requested_input(self):
+        self.start()
+        self.response = {"steps": [step("zone", "buffer", input="src_003")], "outputs": ["zone"]}
+        rejected = self.message("把 src_003（建成区域）当作道路做 300 米缓冲")
+        self.assertEqual(rejected["state"], "clarify", rejected)
+        self.assertNotIn("proposal_id", rejected)
+        polygon_request = "给 src_003 本身做 300 米缓冲"
+        original = self.planner._backend
+
+        def backend(messages):
+            request = json.loads(messages[1]["content"])
+            if "review_reason" in request:
+                self.model_requests.append(request)
+                return json.dumps({"request": polygon_request})
+            return original(messages)
+
+        self.planner._backend = backend
+        result = self.message("不是把 src_003 当作道路做缓冲，" + polygon_request)
+        self.assertEqual(result["state"], "preview", result)
+        self.assertEqual(result["plan"]["evidence"][0]["geometry"], "polygon")
+        self.assertEqual(self.model_requests[-1]["user_turns"], [polygon_request])
+
+    def test_road_buffer_model_cannot_substitute_a_polygon(self):
+        self.start()
+        self.response = {"steps": [step("zone", "buffer", input="src_003")], "outputs": ["zone"]}
+        result = self.message("给道路做 300 米缓冲")
+        self.assertEqual(result["state"], "clarify", result)
+        self.assertIn("线", result["message"])
+        self.assertNotIn("proposal_id", result)
+
+    def test_vector_revision_receives_the_previous_validated_graph(self):
+        self.start()
+        self.assertEqual(self.message()["state"], "preview")
+        self.response = chain()
+        self.response["steps"][2]["params"]["distance_m"] = 500
+        revised = self.message("把缓冲距离改为 500 米")
+        self.assertEqual(revised["state"], "preview", revised)
+        previous = self.model_requests[-1]["previous_graph"]
+        self.assertEqual(previous["outputs"], ["clipped", "area"])
+        self.assertEqual(previous["steps"][2]["params"]["distance_m"], 300)
+        self.assertIn(COMPOUND, self.model_requests[-1]["user_turns"])
+        self.assertEqual(self.message("给道路做 300 米缓冲")["state"], "preview")
+        self.assertIsNone(self.model_requests[-1].get("previous_graph"))
+
     def test_saved_or_startup_model_can_answer_before_project_is_loaded(self):
         self.sid = self.service.create({"standalone": True, "model": "startup"})["session_id"]
         self.response = {"answer": "经纬度是角度。可选用适合研究区域的等面积投影。"}

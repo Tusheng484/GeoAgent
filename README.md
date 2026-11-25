@@ -1,20 +1,21 @@
-# GeoPilot 1.3
+# GeoPilot 1.4
 
-在源码目录运行 `launch_agent.cmd` 体验当前浏览器工作台。1.3.0 便携包对应发布基线。参阅[浏览器使用和 AI 接入](docs/browser-agent-guide.md)。
+解压 Windows 便携包后运行 `launch_agent.cmd`。首页可连接本机 QGIS 并配置分析模型。参阅 [快速开始](START_HERE.md)。
 
 GeoPilot 是 GIS 分析助手。它能解释当前工程的图层、分析方法和已有成果，并把自然语言任务转成可核对的方案。用户确认后，QGIS/GDAL 在本机解算并保存运行记录。
 
 | 任务 | 从哪里开始 | 交付成果 |
 | --- | --- | --- |
-| 工程图层体检 | 浏览器加载本地 QGIS 工程 | 图层类型、坐标系和数据源问题 |
+| 工程图层体检与批量导入 | 加载本地 QGIS 工程或上传空间数据 | 自动生成上传数据工程，核验图层类型、坐标系、字段和波段 |
 | 矢量与地形分析 | 浏览器对话 | 缓冲、裁剪、相交、差集、重投影、面积统计、DEM 坡度和运行清单 |
 | 多条件选址 | 浏览器、QGIS 侧栏或 CLI | 候选 GeoPackage、面积和要素校验、可追溯版本及 A/B 对比 |
 | 单景 NDVI 与双期植被变化 | 浏览器「遥感影像」，双期亦可用 CLI | NDVI GeoTIFF、有效像元统计。双期另交付差值、变化分级和质量报告 |
 | Sentinel-2 地块分析 | 加载工程并选择分析模型 | SCL 掩膜后的双期 NDVI 差值、地块覆盖与均值、确认记录 |
+| 公开影像与地点变化 | 对话描述地点与年份，或使用 `imagery` CLI | STAC 候选、研究区 COG 子集、SCL 掩膜、真／假彩色、四种指数、双期差值和 QGIS 工程 |
 
 ## 安装与体验
 
-- 本地交付包见 `dist/1.3.0/`，包括浏览器便携 ZIP、Python wheel、QGIS 插件 ZIP 和 SHA-256 清单。
+- 1.4.0 提供浏览器便携 ZIP、Python wheel、QGIS 插件 ZIP 和 SHA-256 清单。从源码按下方命令生成到 `dist/1.4.0/`。
 - [浏览器验收清单](docs/browser-agent-acceptance.md)
 - [真实数据与真实 API 测试指南](docs/real-data-api-testing.md)
 - [浏览器模型与 QGIS 工具架构](docs/model-tool-composition.md)
@@ -37,7 +38,7 @@ python -B -m unittest discover -s tests -v
 
 ```powershell
 New-Item -ItemType Directory -Force .\dist | Out-Null
-python -B scripts/build_release.py --output .\dist\1.3.0
+python -B scripts/build_release.py --output .\dist\1.4.0
 ```
 
 ## 工程结构
@@ -50,6 +51,7 @@ python -B scripts/build_release.py --output .\dist\1.3.0
 | `tests/` | 单元、真实 QGIS/GDAL 集成及工程评估 |
 | `docs/` | 设计、复现和使用文档 |
 | `dist/` | 本地打包结果，可按上面的命令重新构建 |
+| `outputs/` | 本机工程输入、分析运行和导出的成果 |
 
 [架构设计](docs/architecture.md) · [验收与复现](docs/core-validation.md) · [工程能力路线](docs/engineering-roadmap.md) · [可选的 QGIS MCP 联调](docs/qgis-local-setup.md)
 

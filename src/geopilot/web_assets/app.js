@@ -26,6 +26,10 @@ function text(value) {
   return "";
 }
 
+function replyText(data, fallback) {
+  return [text(data.message) || fallback, text(data.assistant_note)].filter(Boolean).join("\n\n");
+}
+
 function tell(value, kind = "assistant") {
   $("welcome").hidden = true;
   const node = make("article", "message " + kind);
@@ -63,6 +67,10 @@ function controls() {
     "保存后会替换此前配置，密钥由 Windows 为当前用户加密。" :
     "密钥会由 Windows 为当前用户加密保存，重启后可继续使用。";
   const enabled = free && !!state.session;
+  for (const id of ["connect-qgis", "upload-files", "setup-qgis", "setup-model"]) $(id).disabled = !enabled;
+  const modelMode = $("model-mode").value;
+  $("activate-model").hidden = modelMode === "api" ? !state.modelConfig : modelMode !== "saved" || !state.saved;
+  $("activate-model").disabled = !enabled || !apiReady;
   $("new-chat").disabled = !free;
   $("send-message").disabled = !enabled;
   input.disabled = !enabled;
@@ -188,7 +196,7 @@ function applyModelMode() {
       "选址指令会交给启动时配置的 CLI；是否联网由该工具决定。" :
       "选址与多步分析任务会发给启动时配置的 API 模型，多步分析还会提供有限的图层元数据。");
   } else if (selected === "api") {
-    modelStatus("测试通过后才能为新会话加载工程。");
+    modelStatus("测试连接后，可把模型应用到当前对话。");
   } else {
     modelStatus("无需密钥或联网；支持下方示例中的选址与修订指令。");
   }
@@ -238,7 +246,7 @@ async function testModel() {
       modelStatus("测试已过期。新建 API 会话前请重新测试。");
       controls();
     }, seconds * 1000);
-    modelStatus("测试通过。请在 " + Math.ceil(seconds / 60) + " 分钟内加载工程；密钥输入框已清空。", "success");
+    modelStatus("测试通过。请在 " + Math.ceil(seconds / 60) + " 分钟内应用到当前对话，或保存配置。", "success");
   } catch (error) {
     // Display only locally defined, exact service errors; never reflect provider response text.
     const safe = new Set([
@@ -278,6 +286,94 @@ async function rememberModel() {
     modelStatus("已保存。下次打开会自动选用此配置，无需重新填写密钥。", "success");
   } catch {
     modelStatus("未能保存配置。请检查本机配置目录是否可写，或重新测试后重试。", "error");
+  } finally {
+    busy(false);
+  }
+}
+
+async function activateModel() {
+  if (!state.session || state.busy || state.job) return;
+  const saved = $("model-mode").value === "saved";
+  busy(true);
+  try {
+    const data = await request("/activate-model", { session_id: state.session,
+      ...(saved ? { saved: true } : { config_id: state.modelConfig }) });
+    state.sessionMode = data.model_mode;
+    if (!saved) clearModelTest();
+    $("service-mode").textContent = modelLabel(data.model_mode);
+    retire("已切换模型，请重新生成方案。");
+    state.taskForm?.remove();
+    state.taskForm = null;
+    modelStatus("当前对话已启用 API 模型。", "success");
+    $("model-settings").open = false;
+    tell("模型已接入。你可以描述想比较的地点和年份，或上传空间数据后说出分析目标。");
+  } catch (error) {
+    modelStatus(error.message, "error");
+  } finally {
+    busy(false);
+  }
+}
+
+async function connectQgis() {
+  if (!state.session || state.busy || state.job) return;
+  const status = $("project-status");
+  busy(true);
+  try {
+    const data = await request("/connect-qgis", { session_id: state.session, qgis_root: $("qgis-root").value.trim() }, 60000);
+    status.textContent = "已连接 " + data.version + "。可以上传数据、查询公开影像或加载工程。";
+    status.classList.remove("error");
+    $("project-label").textContent = state.project ? "已连接" : "QGIS 已连接";
+  } catch (error) {
+    status.textContent = error.message;
+    status.classList.add("error");
+  } finally {
+    busy(false);
+  }
+}
+
+async function importFiles(files) {
+  if (!state.session || state.busy || state.job || !files.length) return;
+  const root = $("qgis-root").value.trim();
+  if (!root) {
+    showProjectSettings();
+    tell("请先连接本地 QGIS，再选择要上传的数据。");
+    return;
+  }
+  if (files.length > 20 || files.some((file) => file.size < 1 || file.size > 256 * 1024 * 1024) ||
+      files.reduce((size, file) => size + file.size, 0) > 1024 ** 3) {
+    tell("最多选择 20 份非空文件，单文件 256 MiB，合计 1 GiB。", "error");
+    return;
+  }
+  busy(true);
+  flag("chat-state", "导入数据中", "working");
+  try {
+    const ids = [];
+    for (const file of files) {
+      const query = new URLSearchParams({ session_id: state.session, name: file.name });
+      const response = await fetch("/api/v1/upload?" + query, { method: "POST", body: file,
+        headers: { "Content-Type": "application/octet-stream", "X-GeoPilot-Token": state.token },
+        signal: AbortSignal.timeout(120000) });
+      const data = await response.json();
+      if (!response.ok || typeof data.upload_id !== "string") throw new Error(data.error || "文件上传失败。");
+      ids.push(data.upload_id);
+    }
+    const data = await request("/attach-uploads", { session_id: state.session, upload_ids: ids, qgis_root: root }, 120000);
+    retire("已加载本批数据，请重新生成方案。");
+    state.project = true;
+    state.taskForm?.remove();
+    state.taskForm = null;
+    state.resume = "";
+    clearResult();
+    renderLayers(data);
+    renderBindings(data);
+    $("project-label").textContent = "已导入数据";
+    $("project-layers").open = true;
+    const usable = data.layers.filter((layer) => !layer.problem).length;
+    tell(`已导入 ${files.length} 份文件，核验通过 ${usable}/${data.layers.length} 个图层（${data.working_crs}）。请描述要分析的内容。`);
+    flag("chat-state", "可发送指令", "active");
+  } catch (error) {
+    tell(error.message, "error");
+    flag("chat-state", "导入失败", "error");
   } finally {
     busy(false);
   }
@@ -464,7 +560,8 @@ async function newChat() {
   try {
     const selected = $("model-mode").value;
     const model = ["saved", "startup"].includes(selected) ? selected : "rules";
-    const data = await request("/session", { standalone: true, model });
+    const root = $("qgis-root").value.trim();
+    const data = await request("/session", { standalone: true, model, ...(root ? { qgis_root: root } : {}) });
     state.session = data.session_id;
     state.sessionMode = data.model_mode;
     state.project = false;
@@ -690,7 +787,7 @@ function renderTaskForm(data) {
   }
   form.append(grid);
   const actions = make("div", "proposal-actions");
-  const submit = make("button", "button button-primary", "生成方案");
+  const submit = make("button", "button button-primary", data.submit_label || "生成方案");
   submit.type = "submit";
   actions.append(submit);
   if (data.demo) {
@@ -737,7 +834,7 @@ async function sendMessage(raw, source = "text") {
     if (data.action !== "project") state.resume = "";
     if (data.state === "clarify") {
       flag("chat-state", "需要补充", "working");
-      tell(text(data.message) || "请补充分析所需的信息。");
+      tell(replyText(data, "请补充分析所需的信息。"));
       if (data.action === "project") {
         state.resume = intent;
         const attach = make("button", "button button-secondary", "设置本地工程");
@@ -771,10 +868,10 @@ async function sendMessage(raw, source = "text") {
         transcript.append(bind);
       }
     } else if (data.state === "preview") {
-      tell(text(data.message) || "请核对下面的执行方案。");
+      tell(replyText(data, "请核对下面的执行方案。"));
       showPreview(data);
     } else {
-      tell(text(data.message) || "请描述要完成的任务。");
+      tell(replyText(data, "请描述要完成的任务。"));
       if (data.starters?.length) {
         const choices = make("div", "guide-actions");
         for (const item of data.starters) {
@@ -855,7 +952,7 @@ async function watchJob(job) {
     if (data.state === "succeeded") {
       state.job = "";
       flag("chat-state", "可继续对话", "active");
-      const done = tell(text(data.message) || "任务完成。");
+      const done = tell(replyText(data, "任务完成。"));
       const resultLink = make("button", "button button-secondary result-jump", "查看成果");
       resultLink.type = "button";
       const result = data.result || {};
@@ -874,7 +971,7 @@ async function watchJob(job) {
       state.job = "";
       flag("chat-state", "执行失败", "error");
       flag("result-state", "本轮未完成", "error");
-      tell(text(data.message || data.error) || "本轮没有生成可用成果。请检查参数后再试。", "error");
+      tell(replyText(data, text(data.error) || "本轮没有生成可用成果。请检查参数后再试。"), "error");
       controls();
       return;
     }
@@ -951,6 +1048,22 @@ function showTaskResult(result) {
     panel.append(diagnostics);
   }
   if (result.parcel_analysis) renderParcelCoverage(panel, result.parcel_analysis);
+  if (result.task === "online_imagery") {
+    const open = make("button", "button button-primary", "在 QGIS 打开影像工程");
+    open.type = "button";
+    open.addEventListener("click", async () => {
+      open.disabled = true;
+      try {
+        await request("/open-imagery", { session_id: state.session });
+        open.textContent = "已启动 QGIS";
+      } catch (error) {
+        tell(error.message, "error");
+      } finally {
+        open.disabled = false;
+      }
+    });
+    panel.append(open);
+  }
   if (result.task === "vector_plan") {
     const reusable = (result.artifacts || []).filter((artifact) => artifact.reuse_id);
     if (reusable.length) panel.append(make("p", "caption",
@@ -1244,6 +1357,26 @@ $("project-form").addEventListener("submit", (event) => {
   loadProject(false);
 });
 $("load-demo").addEventListener("click", () => loadProject(true));
+$("connect-qgis").addEventListener("click", connectQgis);
+$("activate-model").addEventListener("click", activateModel);
+$("setup-qgis").addEventListener("click", () => {
+  $("project-settings").open = true;
+  $("qgis-root").focus();
+});
+$("setup-model").addEventListener("click", () => {
+  $("model-settings").open = true;
+  if (!state.saved && state.startupModel === "rules") {
+    $("model-mode").value = "api";
+    applyModelMode();
+  }
+  $("model-mode").focus();
+});
+$("upload-files").addEventListener("click", () => $("data-files").click());
+$("data-files").addEventListener("change", (event) => {
+  const files = [...event.target.files];
+  event.target.value = "";
+  importFiles(files);
+});
 $("binding-form").addEventListener("submit", (event) => {
   event.preventDefault();
   sendMessage("", "bindings");

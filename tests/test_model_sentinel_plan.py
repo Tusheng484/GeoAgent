@@ -2,10 +2,13 @@
 import copy
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from geopilot.agent import sentinel_plan
 from geopilot.agent.providers import ModelPlanner
+from geopilot.web import LocalAgent, Session
 
 
 PROMPT = "比较两期 Sentinel-2，按各期 SCL 掩膜后统计地块 NDVI 差值，变化阈值 0.25，覆盖率低于 70% 标记"
@@ -88,3 +91,37 @@ class SentinelPlanningTests(TestCase):
         partial = {k: a for k, a in self.assets.items() if k != "s2_006"}
         self.assertIn("没有找到两个日期", sentinel_plan.missing(partial))
         self.assertIsNone(sentinel_plan.missing(self.assets))
+
+    def test_unsupported_ndvi_request_cannot_revise_an_earlier_plan(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        service = LocalAgent(directory)
+        self.addCleanup(service.close)
+        requests = []
+
+        def model(messages):
+            requests.append(json.loads(messages[1]["content"]))
+            return json.dumps({"clarify": "unsupported", "question": "城市扩张需要地类分类。你想了解 QGIS 中的分类步骤吗？"})
+
+        planner = ModelPlanner(model)
+        project = directory / "project.qgs"
+        session = Session(project, directory, directory, {"layers": []}, planner, False, model_enabled=True)
+        session.sentinel_turns = (PROMPT,)
+        session.sentinel_graph = graph(self.rows, cutoff=0.50)
+        session.proposal = {"id": "old-plan"}
+        service.sessions["sample"] = session
+        catalog = self.enterContext(patch("geopilot.agent.sentinel_plan.catalog",
+                                          return_value=(self.assets, [], None)))
+        result = service.message({"session_id": "sample",
+                                  "text": "用 NDVI 自动提取城市扩张并直接更新工程中的地块数据"})
+        self.assertNotIn("proposal_id", result)
+        self.assertIn("城市扩张", result["message"])
+        self.assertIn("QGIS 中的分类步骤", result["message"])
+        self.assertEqual(requests[0]["active_task"], sentinel_plan.TASK)
+        self.assertIsNone(session.proposal)
+        catalog.assert_not_called()
+        planner._backend = lambda _: '{"task":"sentinel_parcels"}'
+        rejected = service.message({"session_id": "sample",
+                                    "text": "用 NDVI 自动提取城市扩张并直接更新工程中的地块数据"})
+        self.assertEqual(rejected["state"], "clarify")
+        self.assertIsNone(session.proposal)
+        catalog.assert_not_called()

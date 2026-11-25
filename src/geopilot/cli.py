@@ -7,7 +7,7 @@ import sys
 
 from geopilot.agent.demo import suitability_demo
 from geopilot.agent.revision import analyze_revision
-from geopilot import __version__, remote_sensing_cli, revision_cli, web
+from geopilot import __version__, imagery_cli, remote_sensing_cli, revision_cli, web
 from geopilot.tools.desktop_mcp import check_desktop_socket, open_desktop
 
 
@@ -40,6 +40,7 @@ def main(argv: list[str] | None = None) -> int:
             suitability.add_argument("--cache", action="store_true", help="Reuse verified local processing outputs")
     revision_cli.register(commands)
     remote_sensing_cli.register(commands)
+    imagery_cli.register(commands)
     web.register(commands)
     args = parser.parse_args(argv)
 
@@ -50,6 +51,8 @@ def main(argv: list[str] | None = None) -> int:
         return revision_cli.run(args)
     if args.command == "remote-sensing":
         return remote_sensing_cli.run(args)
+    if args.command == "imagery":
+        return imagery_cli.run(args)
 
     if args.command in {"plan", "run"}:
         return _suitability(args)

@@ -95,6 +95,8 @@ class ModelSettingsTests(unittest.TestCase):
                         turn = json.loads(payload["messages"][1]["content"])
                         if mode == "bad-schema":
                             plan = {"unknown": BAD_KEY}
+                        elif "outcome" in turn:
+                            plan = {"answer": "请核对两期影像和波段。"}
                         elif turn["has_baseline"]:
                             plan = {"action": "apply", "river": 100}
                         else:
@@ -227,7 +229,10 @@ class ModelSettingsTests(unittest.TestCase):
                              {"has_baseline": baseline, "user_turns": [text]})
         remote = self.request("/message", {"session_id": sid, "text": "比较两期 NDVI 变化"}, server=server)
         self.assertEqual((remote["task"], remote["state"]), ("ndvi_change", "clarify"))
-        self.assertEqual(len(self.upstream), 2)
+        self.assertEqual(remote["assistant_note"], "请核对两期影像和波段。")
+        self.assertEqual(len(self.upstream), 3)
+        turn = json.loads(self.upstream[-1][2]["messages"][1]["content"])
+        self.assertEqual(turn["outcome"]["task"], "ndvi_change")
 
     def test_api_verification_script(self):
         script = Path(__file__).resolve().parents[1] / "scripts" / "verify_model_api.py"

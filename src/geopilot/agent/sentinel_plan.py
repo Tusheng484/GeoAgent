@@ -1,9 +1,11 @@
 """Bounded model graph for locally reviewed Sentinel-2 date pairs and parcels."""
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
+import unicodedata
 
 from geopilot.agent.project_source import _actual_crs, _local_source, _read_project, _snapshot
 from geopilot.remote_sensing.sentinel_parcels import SentinelScene, inspect_sentinel_parcels
@@ -62,13 +64,64 @@ class Plan:
     graph: dict
 
 
-def route(prompt, pending=False):
-    value = prompt.strip().casefold()
-    if not value:
-        return False
-    if re.search(r"sentinel[\s-]*2|哨兵\s*2|\bscl\b|(?:ndvi|植被指数).*(?:地块|宗地|parcel)|(?:地块|宗地|parcel).*(?:ndvi|植被指数)", value):
-        return True
-    return pending and bool(re.search(r"覆盖率|变化阈值|低覆盖|标识字段|阈值|(?:更换|使用|改用|用)\s*(?:s2_|poly_)|\bf\d{2}\b|\b\d{4}-\d{2}-\d{2}\b|波段|(?:地块|研究区)(?:用|选)|用[「“]", value))
+SENTINEL = r"sentinel[\s-]*2|哨兵\s*2"
+SCL = r"(?<![a-z])scl(?![a-z])"
+PARCELS = r"地块|宗地|parcel"
+CHANGE = r"ndvi|植被指数|两期|双期|差值|覆盖率"
+PARCEL_ANALYSIS = re.compile(
+    rf"(?:{PARCELS}).{{0,14}}(?:覆盖|统计|汇总|差值|变化)"
+    rf"|(?:统计|汇总|计算|评估|标记).{{0,14}}(?:{PARCELS})"
+    r"|\b(?:summari[sz]e|aggregate|per|by)\b.{0,20}\bparcels?\b"
+)
+PARAMETER_EDIT = re.compile(
+    r"(?:请\s*)?(?:(?:把|将)\s*)?(?:(?:上次|上一轮)(?:的)?\s*)?"
+    r"(?P<parameter>(?:低)?覆盖(?:率)?(?:阈值)?|(?:ndvi\s*)?变化阈值|阈值)\s*"
+    r"(?:从\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*%?\s*)?"
+    r"(?:改[为成]|调整[为到]|设(?:置)?为|[=:])\s*(?P<number>[+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*(?P<percent>%)?[。.!！]?"
+)
+ASSET_ROLE = r"较早|较晚|早期|晚期|[ab]\s*期|研究区|地块|宗地|标识字段|唯一标识|波段|红光|近红外|scl"
+ASSET_BIND = r"使用|选择|改用|用|选|改[为成]|设为|是|为|=|:"
+ASSET_REF = r's2_\d+|poly_\d+|f\d{2}|b0[48]|\d{4}-\d{2}-\d{2}|[「“"][^」”"]+[」”"]'
+ASSET_REPLY = re.compile(
+    rf"(?:请\s*)?(?:(?:把|将)\s*)?(?:(?:{ASSET_ROLE})\s*(?:{ASSET_BIND})\s*(?:{ASSET_REF}|[\w-]{{1,40}})"
+    rf"|(?:{ASSET_BIND})\s*(?:{ASSET_REF})|(?:{ASSET_REF}))[。.!！]?"
+)
+
+
+def route(prompt):
+    value = unicodedata.normalize("NFKC", prompt).strip().casefold()
+    return bool(PARCEL_ANALYSIS.search(value) and re.search(CHANGE, value) and (
+        re.search(rf"{SENTINEL}|{SCL}|ndvi|植被指数", value) or
+        re.search(r"共同覆盖|低覆盖", value)
+    ))
+
+
+def asks_for_scl(prompt):
+    value = unicodedata.normalize("NFKC", prompt).strip().casefold()
+    positive = re.sub(rf"(?:不(?:用|使用|需要|按)|无需)\s*(?:{SCL})", "", value)
+    return re.search(SCL, positive) is not None
+
+
+def followup(prompt):
+    value = unicodedata.normalize("NFKC", prompt).strip().casefold()
+    return bool(value and (PARAMETER_EDIT.fullmatch(value) or
+                           all(ASSET_REPLY.fullmatch(clause.strip()) for clause in re.split(r"[,;，；]", value))))
+
+
+def revise_parameter(graph, prompt):
+    match = PARAMETER_EDIT.fullmatch(unicodedata.normalize("NFKC", prompt).strip().casefold())
+    if match is None:
+        return None
+    if match["parameter"] == "阈值":
+        return {"clarify": "parameters"}
+    if graph is None:
+        return None
+    coverage = "覆盖" in match["parameter"]
+    value = float(match["number"]) / (100 if match["percent"] else 1)
+    operation, parameter = ("parcel_coverage", "low_coverage_below") if coverage else ("paired_delta", "threshold")
+    revised = deepcopy(graph)
+    next(step["params"] for step in revised["steps"] if step["operation"] == operation)[parameter] = value
+    return revised
 
 
 def _raster(project, entry, ident, backend, scratch, working_crs, pairs):

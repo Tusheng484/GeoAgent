@@ -52,7 +52,7 @@ VECTOR_STARTERS = (
     ("面积统计", "统计多边形面积"),
     ("重投影", "将图层重投影到工程坐标系"),
 )
-REMOTE_STARTERS = (("单景 NDVI", "计算单景 NDVI"), ("双期变化", "比较双期 NDVI 变化"),
+REMOTE_STARTERS = (("公开 Sentinel-2 影像", "在线影像"), ("单景 NDVI", "计算单景 NDVI"), ("双期变化", "比较双期 NDVI 变化"),
                    ("Sentinel-2 地块覆盖", "比较两期 Sentinel-2 的 SCL 掩膜 NDVI，并统计地块共同覆盖率"))
 DISTANCE = r"([+-]?\d+(?:\.\d+)?)\s*(公里|千米|米|km\b|m\b)"
 EDIT_VALUE = r"(?:改[为成]|调整[为到]|设(?:置)?为|=|:)"
@@ -61,7 +61,18 @@ DECIMAL = r"([+-]?(?:\d+(?:\.\d+)?|\.\d+))"
 QUOTED_LAYER = r'[「“"]([^」”"]+)[」”"]'
 EXPLANATION = re.compile(
     r"^(?:请\s*)?(?:什么是|为[什甚]么|怎么看待|如何理解|(?:帮我)?(?:解释|介绍|描述)(?:一下)?|"
-    r"(?:怎样|怎么|如何)(?:在\s*QGIS\s*中|用\s*QGIS)|(?:what (?:is|are)|why|explain)\b)"
+    r"(?:怎样|怎么|如何)(?:在\s*qgis\s*中|用\s*qgis)|(?:what (?:is|are)|why|explain)\b)"
+)
+NDVI = re.compile(r"(?<![a-z])ndvi(?![a-z])|归一化植被指数")
+UNSUPPORTED_NDVI = re.compile(
+    r"土地利用|地类|城市扩张|建成区扩张|自动(?:去云|识别云)|时间序列|重采样|云检测|拼接|镶嵌"
+    r"|urban (?:expansion|growth)|land[- ](?:use|cover) classif|time series"
+)
+SOURCE_EDIT = re.compile(
+    r"(?:直接|原地|就地)?(?:更新|修改|覆盖(?!率|阈值|比例|面积|范围|统计)|写回|回写|删除|编辑)[^，,。；;\n]{0,24}"
+    r"(?:原(?:始|有)?(?:图层|数据|文件)|源(?:图层|数据|文件)|(?:当前)?工程中(?:的)?[^，,。；;\n]{0,10}"
+    r"(?:图层|数据|属性|(?:地块|宗地)(?:边界|记录|[。.!！]?$)))"
+    r"|(?:写回|回写).{0,16}(?:工程|地块|宗地|图层)|\b(?:overwrite|edit in place|write back to)\b"
 )
 
 
@@ -69,6 +80,15 @@ def wants_explanation(prompt):
     value = unicodedata.normalize("NFKC", prompt).strip().casefold()
     return bool(EXPLANATION.search(value) or
                 re.search(r"(?:是什么|是什么意思|有什么用|有什么区别|怎么理解)[?？。]*$", value))
+
+
+def unsupported_execution(prompt):
+    value = re.sub(QUOTED_LAYER, "", unicodedata.normalize("NFKC", prompt).casefold())
+    if UNSUPPORTED_NDVI.search(value) and (NDVI.search(value) or re.search(r"sentinel[\s-]*2|哨兵\s*2|影像", value)):
+        return "当前工具支持 NDVI 计算和双期变化统计。城市扩张提取、土地利用分类等分析需要相应的分类流程。"
+    if SOURCE_EDIT.search(value):
+        return "当前工具将分析成果保存为独立文件。请说明希望生成的成果，工程源图层保持只读。"
+    return None
 
 
 def route(prompt):
@@ -85,8 +105,8 @@ def route(prompt):
         return "result", value
     goal = re.sub(QUOTED_LAYER, "", value)
     matches = [kind for kind, pattern in PATTERNS.items() if re.search(pattern, goal)]
-    if re.search(r"\bndvi\b|归一化植被指数", goal):
-        if re.search(r"地类|土地利用|城市扩张|自动(?:去云|识别云)|时间序列|重采样|云检测|拼接|镶嵌", goal) or matches:
+    if NDVI.search(goal):
+        if UNSUPPORTED_NDVI.search(goal) or matches:
             return "unsupported_remote", value
         if re.search(r"单[期张景幅]|一[景幅张]|\bsingle\b", goal):
             return "ndvi", value
@@ -126,15 +146,19 @@ def overview(inventory):
 class EngineeringDialogue:
     kind: str | None = None
     values: dict = field(default_factory=dict)
+    road_buffer: bool = False
 
     def reset(self):
         self.kind = None
         self.values.clear()
+        self.road_buffer = False
 
-    def update(self, task, prompt, provided, inventory):
+    def update(self, task, prompt, provided, inventory, *, road_buffer=False):
         if task is not None and task != self.kind:
             self.reset()
             self.kind = task
+        if task == "buffer":
+            self.road_buffer = road_buffer
         if type(provided) is not dict:
             raise ValueError("任务参数必须是 JSON 对象。")
         self.values.update(provided)
@@ -145,6 +169,7 @@ class EngineeringDialogue:
             if len(matches) == 1 and (task or layer_reply):
                 rows = [row for row in inventory["layers"] if not row.get("problem") and row.get("path")
                         and row["geometry"] in OPERATIONS[self.kind].inputs["input"]
+                        and (not self.road_buffer or row["geometry"] == "line")
                         and (self.kind != "slope" or not row.get("dem_problem"))
                         and unicodedata.normalize("NFKC", row["label"]).casefold() == matches[0]]
                 if len(rows) != 1:
@@ -201,6 +226,7 @@ class EngineeringDialogue:
                 {"value": row["id"], "label": row["label"], "source": Path(row["path"]).name}
                 for row in inventory["layers"] if not row.get("problem") and row.get("path")
                 and row["geometry"] in geometries
+                and (not self.road_buffer or row["geometry"] == "line")
                 and (self.kind != "slope" or not row.get("dem_problem"))
             ]) for port, geometries in spec.inputs.items()]
             if self.kind == "buffer":

@@ -4,10 +4,52 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
+from tempfile import TemporaryDirectory
 
 
 class RasterProcessingError(RuntimeError):
     """A local raster request could not be safely processed."""
+
+
+def imagery_request(request, qgis_root, *, timeout, pyqgis=False):
+    executable, dll = sys.executable, []
+    source = Path(__file__).resolve().parents[2]
+    env = {**os.environ, "PYTHONPATH": str(source), "PYTHONIOENCODING": "utf-8", "PYTHONNOUSERSITE": "1"}
+    if qgis_root is not None:
+        root = Path(qgis_root).resolve(strict=True)
+        executable, bin_dir, env = qgis_python(root)
+        dll = [str(bin_dir)]
+        if pyqgis:
+            qgis, qt = root / "apps" / "qgis-ltr", root / "apps" / "Qt5"
+            windows = Path(os.environ["SystemRoot"])
+            env.update(QGIS_PREFIX_PATH=qgis.as_posix(),
+                       QT_PLUGIN_PATH=os.pathsep.join(map(str, (qt / "plugins", qgis / "qtplugins"))),
+                       PYTHONPATH=os.pathsep.join(map(str, (source, qgis / "python"))),
+                       PATH=os.pathsep.join(map(str, (qgis / "bin", qt / "bin", bin_dir,
+                                                     windows / "System32", windows, windows / "System32" / "WBem"))))
+            dll.extend(map(str, (qgis / "bin", qt / "bin")))
+    for key in tuple(env):
+        if key.startswith("GEOPILOT_MODEL_") or key == "PYTHONHOME":
+            env.pop(key)
+    with TemporaryDirectory(prefix="gp-imagery-") as profile:
+        if pyqgis:
+            env.update(QT_QPA_PLATFORM="offscreen", QGIS_CUSTOM_CONFIG_PATH=profile)
+        try:
+            reply = subprocess.run([str(executable), "-B", "-m", "geopilot.remote_sensing._imagery_worker", *dll],
+                                   input=json.dumps(request, allow_nan=False), capture_output=True,
+                                   encoding="utf-8", errors="replace", timeout=timeout, env=env, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise RasterProcessingError(f"影像操作超过 {timeout} 秒。") from exc
+    if reply.returncode:
+        raise RasterProcessingError(reply.stderr.strip()[-1200:] or f"影像进程退出，代码 {reply.returncode}。")
+    try:
+        response = json.loads(reply.stdout)
+    except json.JSONDecodeError as exc:
+        raise RasterProcessingError("影像进程未返回有效结果。") from exc
+    if response.get("success") is not True:
+        raise RasterProcessingError(response.get("error", "影像处理失败。"))
+    return response["result"]
 
 
 def qgis_python(root: Path) -> tuple[Path, Path, dict[str, str]]:
