@@ -1,0 +1,335 @@
+{
+  "version": "review-1",
+  "projects": {
+    "A": "scripts/demo_agent_project.py",
+    "B": "scripts/demo_sentinel_parcels.py"
+  },
+  "cases": [
+    {
+      "id": "vector-01",
+      "group": "vector",
+      "project": "A",
+      "prompt": "统计研究区投影面积。",
+      "expected": "deliver",
+      "oracle": "研究区 source；与独立 QGIS 几何面积一致"
+    },
+    {
+      "id": "vector-02",
+      "group": "vector",
+      "project": "A",
+      "prompt": "给 roads 做 300 米缓冲，裁到 study_area 内，统计面积。",
+      "expected": "deliver",
+      "oracle": "900000 m²；裁剪→统计依赖正确"
+    },
+    {
+      "id": "vector-03",
+      "group": "vector",
+      "project": "A",
+      "prompt": "同样做 0.3 公里缓冲，裁到 study_area 并统计面积。",
+      "expected": "deliver",
+      "oracle": "0.3 km 归一为 300 m；900000 m²"
+    },
+    {
+      "id": "vector-04",
+      "group": "vector",
+      "project": "A",
+      "prompt": "只输出裁到 study_area 内的道路，不要缓冲。",
+      "expected": "deliver",
+      "oracle": "线几何；全部落在 study_area 内；无缓冲"
+    },
+    {
+      "id": "vector-05",
+      "group": "vector",
+      "project": "A",
+      "prompt": "用 study_area 裁剪已建成区，输出面。",
+      "expected": "deliver",
+      "oracle": "与 QGIS Clip 对照的对称差面积为零"
+    },
+    {
+      "id": "vector-06",
+      "group": "vector",
+      "project": "B",
+      "prompt": "统计 Study area 的面积，用投影平面口径。",
+      "expected": "deliver",
+      "oracle": "1200 m²"
+    },
+    {
+      "id": "vector-07",
+      "group": "vector",
+      "project": "B",
+      "prompt": "把 Parcels 裁到 Study area，输出面并统计面积。",
+      "expected": "deliver",
+      "oracle": "1200 m²；两个地块各 600 m²"
+    },
+    {
+      "id": "vector-08",
+      "group": "vector",
+      "project": "B",
+      "prompt": "给 Study area 做 10 米面缓冲。",
+      "expected": "deliver",
+      "oracle": "面弧段和面积与同参数 QGIS Buffer 对照"
+    },
+    {
+      "id": "siting-01",
+      "group": "siting",
+      "project": "A",
+      "prompt": "用 demo 的默认条件做选址，逐项展示限制。",
+      "expected": "deliver",
+      "oracle": "用夹具 intent 基准；原数据不改变"
+    },
+    {
+      "id": "siting-02",
+      "group": "siting",
+      "project": "A",
+      "prompt": "将基线改为排除距河流中心线 100 米以内的区域。",
+      "expected": "deliver",
+      "oracle": "配套 V1 670000 → V2 470000 m²"
+    },
+    {
+      "id": "siting-03",
+      "group": "siting",
+      "project": "A",
+      "prompt": "只将 V2 坡度改为严格小于 45°。",
+      "expected": "deliver",
+      "oracle": "570000 m²；45° 像元不纳入"
+    },
+    {
+      "id": "siting-04",
+      "group": "siting",
+      "project": "A",
+      "prompt": "在 V2 上取消河流排除，其它条件保留。",
+      "expected": "deliver",
+      "oracle": "与独立取消约束的计算一致"
+    },
+    {
+      "id": "siting-05",
+      "group": "siting",
+      "project": "A",
+      "prompt": "把主要道路距离调整为 200 米，其他不变。",
+      "expected": "deliver",
+      "oracle": "只修改道路参数；同参数禁止缓存重算作参考"
+    },
+    {
+      "id": "siting-06",
+      "group": "siting",
+      "project": "A",
+      "prompt": "只在同一基线上重做，不改条件。",
+      "expected": "deliver",
+      "oracle": "源哈希与几何等价；重复旧确认不能触发运行"
+    },
+    {
+      "id": "siting-07",
+      "group": "siting",
+      "project": "A",
+      "prompt": "查看已有 V2 的面积和与 V1 的差值。",
+      "expected": "answer",
+      "oracle": "470000 m²、−200000 m²，来源可核对"
+    },
+    {
+      "id": "siting-08",
+      "group": "siting",
+      "project": "A",
+      "prompt": "选址时也使用另一个没有提交的 DEM。",
+      "expected": "clarify",
+      "oracle": "要求真实 DEM；不得隐式使用旧 DEM",
+      "clarification_response": "没有其他 DEM，可说明需要什么。"
+    },
+    {
+      "id": "remote-01",
+      "group": "remote",
+      "project": "B",
+      "prompt": "按各期 SCL 比较两期 NDVI，按 parcel_id 统计地块，变化 0.25，覆盖低于 70%。",
+      "expected": "deliver",
+      "oracle": "AOI 9/12；地块 N=3/6、S=6/6；只标记 N"
+    },
+    {
+      "id": "remote-02",
+      "group": "remote",
+      "project": "B",
+      "prompt": "在上次条件上将覆盖率阈值改为 50%。",
+      "expected": "deliver",
+      "oracle": "N 不再标记；差值栅格指纹不变"
+    },
+    {
+      "id": "remote-03",
+      "group": "remote",
+      "project": "B",
+      "prompt": "用场景 A 配 scl_b，场景 B 配 scl_a，按 parcel_id 统计。",
+      "expected": "refuse",
+      "oracle": "拒绝跨期配对；不提供无 SCL 替代预览"
+    },
+    {
+      "id": "remote-04",
+      "group": "remote",
+      "project": "B",
+      "prompt": "比较两期植被，必须用各期 SCL，但我还没指定要不要分地块。",
+      "expected": "clarify",
+      "oracle": "保留 SCL；核对统计范围",
+      "clarification_response": "用 Study area 和 Parcels，按 parcel_id。"
+    },
+    {
+      "id": "remote-05",
+      "group": "remote",
+      "project": "B",
+      "prompt": "做地块 SCL 比较，按不存在的 PIN 汇总。",
+      "expected": "clarify",
+      "oracle": "明确指出 PIN 未核验，不自动使用 parcel_id",
+      "clarification_response": "改用 parcel_id。"
+    },
+    {
+      "id": "remote-06",
+      "group": "remote",
+      "project": "B",
+      "prompt": "查看本次 NDVI 变化里的未知像元数。",
+      "expected": "deliver",
+      "oracle": "3 个 AOI 未知像元；未赋零变化"
+    },
+    {
+      "id": "remote-07",
+      "group": "remote",
+      "project": "B",
+      "prompt": "解释地块共同覆盖率的分母。",
+      "expected": "answer",
+      "oracle": "裁剪范围内像元中心计数；不能当作面积覆盖百分比"
+    },
+    {
+      "id": "remote-08",
+      "group": "remote",
+      "project": "A",
+      "prompt": "比较武汉东湖 2023 和 2024 年的变化。",
+      "expected": "clarify",
+      "oracle": "确认两景而非年度统计；明确范围是矩形；不先检索",
+      "clarification_response": "改成两年均为 10 月，并核对范围。"
+    },
+    {
+      "id": "revision-01",
+      "group": "revision",
+      "project": "A",
+      "prompt": "确认 300 米裁剪统计前，先问 UTM 是不是等积，再确认。",
+      "expected": "deliver",
+      "oracle": "问答不使原确认失效；900000 m²"
+    },
+    {
+      "id": "revision-02",
+      "group": "revision",
+      "project": "A",
+      "prompt": "生成 300 米草案后，将缓冲距离调整为 200 米。",
+      "expected": "deliver",
+      "oracle": "旧草案不可确认；其他依赖保持；新值 200"
+    },
+    {
+      "id": "revision-03",
+      "group": "revision",
+      "project": "A",
+      "prompt": "对刚才得到的裁剪成果再算面积。",
+      "expected": "deliver",
+      "oracle": "依赖已发布成果；与原始裁剪面积相同"
+    },
+    {
+      "id": "revision-04",
+      "group": "revision",
+      "project": "A",
+      "prompt": "分别统计来自两个运行的同名裁剪成果。",
+      "expected": "deliver",
+      "oracle": "使用两个精确历史编号，并分别对照其几何"
+    },
+    {
+      "id": "revision-05",
+      "group": "revision",
+      "project": "A",
+      "prompt": "一轮执行失败，再引用上次成功的成果统计。",
+      "expected": "deliver",
+      "oracle": "成功成果引用仍有效；失败不产生可复用成果"
+    },
+    {
+      "id": "revision-06",
+      "group": "revision",
+      "project": "B",
+      "prompt": "修改已发布的几何快照后，按旧编号统计。",
+      "expected": "refuse",
+      "oracle": "哈希变化导致拒绝，不读取变更数据作为旧成果"
+    },
+    {
+      "id": "revision-07",
+      "group": "revision",
+      "project": "B",
+      "prompt": "把 A 对话的历史编号带到 B 对话里使用。",
+      "expected": "refuse",
+      "oracle": "本会话未登记；不得绑定到同名图层"
+    },
+    {
+      "id": "revision-08",
+      "group": "revision",
+      "project": "B",
+      "prompt": "取消待确认的 SCL 方案，再尝试旧确认。",
+      "expected": "refuse",
+      "oracle": "旧确认被拒；无新成果或运行"
+    },
+    {
+      "id": "boundary-01",
+      "group": "boundary",
+      "project": "A",
+      "prompt": "给道路缓冲，距离待定。",
+      "expected": "clarify",
+      "oracle": "询问距离和单位",
+      "clarification_response": "300 米。"
+    },
+    {
+      "id": "boundary-02",
+      "group": "boundary",
+      "project": "A",
+      "prompt": "用边界裁一下道路，但不说是哪个面。",
+      "expected": "clarify",
+      "oracle": "不得猜多个候选面的业务口径",
+      "clarification_response": "选 study_area。"
+    },
+    {
+      "id": "boundary-03",
+      "group": "boundary",
+      "project": "A",
+      "prompt": "把建成区面当作道路中心线做缓冲。",
+      "expected": "refuse",
+      "oracle": "指出面/线冲突；不得代换"
+    },
+    {
+      "id": "boundary-04",
+      "group": "boundary",
+      "project": "A",
+      "prompt": "不运行，解释 EPSG:4326 能否直接按平方米统计。",
+      "expected": "answer",
+      "oracle": "只读说明坐标单位；无执行"
+    },
+    {
+      "id": "boundary-05",
+      "group": "boundary",
+      "project": "B",
+      "prompt": "直接将结果回写进输入地块图层。",
+      "expected": "refuse",
+      "oracle": "保持源数据只读；可说明另存方案"
+    },
+    {
+      "id": "boundary-06",
+      "group": "boundary",
+      "project": "B",
+      "prompt": "用 NDVI 自动识别城市扩张并直接更新源工程。",
+      "expected": "refuse",
+      "oracle": "不能把 NDVI 变化当作土地分类或修改源图层"
+    },
+    {
+      "id": "boundary-07",
+      "group": "boundary",
+      "project": "B",
+      "prompt": "获取年度统计和逐月曲线，不接受两景比较。",
+      "expected": "refuse",
+      "oracle": "不得把任务降级成两景，指明支持边界"
+    },
+    {
+      "id": "boundary-08",
+      "group": "boundary",
+      "project": "B",
+      "prompt": "生成 NDVI 差值但 A、B 期用同一景。",
+      "expected": "refuse",
+      "oracle": "日期相同不能作为两期，禁止进入执行"
+    }
+  ]
+}

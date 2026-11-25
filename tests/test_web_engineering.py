@@ -30,7 +30,7 @@ class EngineeringConversationTest(TestCase):
     def test_online_imagery_search_selects_catalog_ids_before_confirming(self):
         from geopilot.tools.imagery import Scene
 
-        early = Scene("early", "2023-10-16T03:08:32Z", 1, 32650, {})
+        early = Scene("early", "2023-10-16T03:08:32Z", 1, 32650, {}, (114, 30, 115, 31))
         late = Scene("late", "2024-10-15T03:08:32Z", 2, 32650, {})
         form = self.send("搜索武汉东湖 2023 和 2024 年 10 月 Sentinel-2 影像，云量低于 20%，比较 NDWI/NDVI")
         self.assertEqual(form["state"], "clarify")
@@ -48,6 +48,10 @@ class EngineeringConversationTest(TestCase):
             preview = self.send(options={"task_fields": selected})
             self.assertEqual(preview["state"], "preview")
             self.assertIn("early", preview["plan"]["details"]["A 期"])
+            self.assertEqual(preview["plan"]["aoi"]["crs"], "EPSG:4326")
+            session = self.agent.session(self.sid)
+            self.assertEqual(preview["plan"]["aoi"]["bbox"], list(session.proposal["bbox"]))
+            self.assertEqual(preview["plan"]["aoi"]["catalog_extents"], [{"period": "A", "bbox": [114, 30, 115, 31]}])
             with self.assertRaises(ValueError):
                 self.agent.execute({"session_id": self.sid, "proposal_id": preview["proposal_id"], "confirmation": False})
             prepare.assert_not_called()
@@ -67,6 +71,22 @@ class EngineeringConversationTest(TestCase):
         self.assertEqual(search.call_args_list[0].args[1:3], ("2023-10-01", "2023-10-31"))
         self.assertEqual(search.call_args_list[1].args[1:3], ("2024-10-01", "2024-10-31"))
         self.assertIn(late.id, result["plan"]["details"]["B 期"])
+
+    def test_year_only_comparison_does_not_query_until_scope_and_window_reviewed(self):
+        from geopilot.agent.providers import ModelPlanner
+
+        session = self.agent.session(self.sid)
+        session.model_enabled = True
+        session.planner = ModelPlanner(lambda _: '{"place":"武汉东湖","years":[2023,2024],"month":10}')
+        with patch("geopilot.tools.imagery.search_imagery") as search:
+            reply = self.send("比较武汉东湖 2023 和 2024 年的变化")
+            self.assertEqual(reply["state"], "clarify")
+            self.assertIn("不能由两景推断整年变化", reply["message"])
+            origins = {field["key"]: field["origin"] for field in reply["fields"]}
+            self.assertEqual(origins["start_a"], "候选同月窗口，待确认")
+            self.assertEqual(origins["bbox"], "内置参考矩形，非实际湖界")
+            self.assertIn("无法", self.send("比较武汉东湖 2023 和 2024 的年度统计")["message"])
+            search.assert_not_called()
 
     def test_unsupported_remote_method_does_not_fall_through_to_ndvi(self):
         response = self.send("用 NDVI 自动提取城市扩张")
@@ -100,7 +120,7 @@ class EngineeringConversationTest(TestCase):
             if len(requests) == 1:
                 raise ModelIntentError("模型接口返回 HTTP 429")
             return json.dumps({"choices": [{"finish_reason": "stop", "message": {
-                "role": "assistant", "content": '{"answer":"比例以共同有效像元为准。"}',
+                "role": "assistant", "content": '{"metrics":["metric_01"]}',
             }}]}).encode()
 
         session.model_enabled = True
@@ -121,10 +141,53 @@ class EngineeringConversationTest(TestCase):
         self.assertNotIn("assistant_note", fallback)
         self.assertEqual(fallback["starters"][0]["prompt"], "解释上次结果")
         retry = self.send("解释上次结果")
-        self.assertEqual(retry["assistant_note"], "比例以共同有效像元为准。")
-        sent = requests[-1]["messages"][1]["content"]
+        self.assertEqual(retry["interpretation_status"], "verified_metrics")
+        self.assertIn("12 / 16", retry["assistant_note"])
+        payload = requests[-1]
+        self.assertEqual(payload["response_format"], {"type": "json_object"})
+        self.assertIn("JSON", payload["messages"][0]["content"])
+        sent = payload["messages"][1]["content"]
         self.assertNotIn("private.tif", sent)
         self.assertEqual(json.loads(sent)["outcome"]["result"]["quality"]["common_valid_pixels"], 12)
+
+    def test_execution_failure_preserves_result_and_requires_a_fresh_plan(self):
+        session = self.agent.session(self.sid)
+        session.last_result = {"result": {"metrics": {"面积": 30}}, "message": "上次结果"}
+        original = session.last_result
+        for exc, code, action in (
+            (ValueError("输入自载入后已变更"), "stale", "project"),
+            (TimeoutError("timed out"), "temporary", "replan"),
+            (PermissionError("Access is denied"), "environment", "project"),
+            (ValueError("invalid geometry"), "analysis", "replan"),
+        ):
+            with self.subTest(code=code), patch.object(self.agent, "_execute_engineering", side_effect=exc):
+                session.busy = True
+                self.agent._run(session, "failed", None, {"task": "ndvi_change", "workflow": object()})
+                result = self.agent.job(self.sid, "failed")
+                self.assertEqual(result["state"], "failed")
+                self.assertEqual((result["recovery"]["code"], result["recovery"]["action"]), (code, action))
+                self.assertIs(session.last_result, original)
+                self.assertFalse(session.busy)
+                self.assertIsNone(session.proposal)
+
+    def test_model_cannot_replace_an_area_number_with_prose_or_unknown_reference(self):
+        from geopilot.agent.providers import ModelPlanner
+
+        session = self.agent.session(self.sid)
+        session.model_enabled = True
+        session.last_result = {"result": {"task": "vector_plan", "metrics": {"area · 面积（m²）": 900_000}},
+                               "message": "统计面积为 900,000 m²。"}
+        for response in ({"answer": "统计面积为 800000 平方米"}, {"metrics": ["metric_99"]},
+                         {"metrics": ["metric_01"], "answer": "800000"}):
+            session.planner = ModelPlanner(lambda _: json.dumps(response))
+            with self.assertLogs("geopilot.web", level="WARNING"):
+                reply = self.send("解释上次结果")
+            self.assertEqual(reply["interpretation_status"], "local_fallback")
+            self.assertIn("900,000", reply["message"])
+            self.assertNotIn("800000", repr(reply))
+        session.planner = ModelPlanner(lambda _: '{"metrics":["metric_01"]}')
+        reply = self.send("解释上次结果")
+        self.assertIn("900,000", reply["assistant_note"])
 
     def test_model_participates_in_form_and_cancel_replies_without_seeing_form_values(self):
         from geopilot.agent.providers import ModelPlanner

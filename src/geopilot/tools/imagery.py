@@ -43,6 +43,7 @@ class Scene:
     cloud: float
     epsg: int
     bands: dict[str, Asset]
+    catalog_bbox: tuple[float, float, float, float] | None = None
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -119,7 +120,11 @@ def _scene(item):
                     or scale <= 0):
                 raise ValueError
             result[band] = Asset(href, resolution, nodata, scale, offset)
-        return Scene(ident, timestamp, cloud, epsg, result)
+        try:
+            box = bounds(item.get("bbox"))
+        except ValueError:
+            box = None  # Optional display evidence; never substitutes for the analysis grid.
+        return Scene(ident, timestamp, cloud, epsg, result, box)
     except (KeyError, TypeError, ValueError, IndexError, AttributeError) as exc:
         raise ValueError("STAC 场景缺少受支持的 COG、投影或标定元数据。") from exc
 

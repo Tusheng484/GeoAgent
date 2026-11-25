@@ -95,6 +95,8 @@ class ModelSettingsTests(unittest.TestCase):
                         turn = json.loads(payload["messages"][1]["content"])
                         if mode == "bad-schema":
                             plan = {"unknown": BAD_KEY}
+                        elif "verified_metrics" in turn and mode != "outcome-unavailable":
+                            plan = {"metrics": ["metric_01"]}
                         elif "outcome" in turn:
                             plan = {"answer": "请核对两期影像和波段。"}
                         elif turn["has_baseline"]:
@@ -156,6 +158,17 @@ class ModelSettingsTests(unittest.TestCase):
                 return data
         finally:
             connection.close()
+
+    def test_planning_and_metric_interpretation_are_tested_separately(self):
+        for mode, expected in (("demo", "passed"), ("outcome-unavailable", "unavailable")):
+            result = self.request("/model/test", {"endpoint": self.endpoint, "model": mode,
+                                                   "api_key": KEY, "check_interpretation": True})
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["interpretation"], expected)
+            self.assertIn("config_id", result)
+            plan, outcome = [json.loads(row[2]["messages"][1]["content"]) for row in self.upstream[-2:]]
+            self.assertEqual(plan["user_turns"], [PROBE])
+            self.assertEqual(outcome["verified_metrics"], {"metric_01": "面积（m²）"})
 
     def test_successful_probe_only_and_single_use(self):
         self.assertEqual(self.upstream, [])
@@ -241,8 +254,11 @@ class ModelSettingsTests(unittest.TestCase):
                                   "--model", "qwen-flash"], env=env, capture_output=True,
                                  encoding="utf-8", timeout=10)
         self.assertEqual(checked.returncode, 0, checked.stderr or checked.stdout)
-        self.assertEqual(checked.stdout.count("[PASS]"), 3)
-        self.assertEqual(len(self.upstream), 3)
+        self.assertEqual(checked.stdout.count("[PASS]"), 5)
+        self.assertEqual(len(self.upstream), 5)
+        for _, _, payload in self.upstream[-2:]:
+            self.assertEqual(payload["response_format"], {"type": "json_object"})
+            self.assertIn("JSON", payload["messages"][0]["content"])
         self.assertNotIn(KEY, checked.stdout + checked.stderr)
 
     def test_whu_verification_requires_the_documented_key(self):

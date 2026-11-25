@@ -93,10 +93,10 @@ class VectorModelTests(TestCase):
         self.assertFalse((self.service.session(self.sid).workspace / "tasks").exists())
         with self.assertRaisesRegex(ValueError, "明确确认"):
             self.service.execute({"session_id": self.sid, "proposal_id": first["proposal_id"], "confirmation": False})
-        # The same prompt and same inputs can produce a different valid graph.
-        # This input guards against merely relabeling a fixed keyword template.
+        # Intersection cannot substitute for clip where overlapping masks may double count.
         self.response["steps"][1]["operation"] = "intersection"
-        second = self.message()
+        self.assertEqual(self.message()["state"], "clarify")
+        second = self.message("给道路做 300 米缓冲，与研究区相交，统计面积")
         self.assertEqual(second["plan"]["steps"][-2]["operation"], "intersection")
         with self.assertRaisesRegex(ValueError, "过期"):
             self.service.execute({"session_id": self.sid, "proposal_id": first["proposal_id"], "confirmation": True})
@@ -105,6 +105,83 @@ class VectorModelTests(TestCase):
         self.assertEqual(self.model_requests[-1]["user_turns"][-1], "我想知道建成区域有多大")
         self.assertEqual([node["operation"] for node in third["plan"]["steps"]], ["summarize_area"])
         self.assertEqual(third["plan"]["evidence"][0]["id"], "src_003")
+
+    def test_explicit_compound_requirements_reject_wrong_distance_missing_clip_area_or_scope(self):
+        self.start()
+        wrong_distance = chain()
+        wrong_distance["steps"][2]["params"]["distance_m"] = 800
+        only_buffer = {"steps": [step("zone", "buffer", input="src_001")], "outputs": ["zone"]}
+        missing_area = {"steps": chain()["steps"][1:], "outputs": ["clipped"]}
+        wrong_scope = chain(study="src_003")
+        wrong_area = chain()
+        wrong_area["steps"][0]["inputs"]["input"] = "zone"
+        for graph, expected in ((wrong_distance, "800 米"), (only_buffer, "裁"),
+                                (missing_area, "面积统计"), (wrong_scope, "其他裁剪范围"), (wrong_area, "面积统计")):
+            with self.subTest(graph=graph):
+                self.response = graph
+                reply = self.message()
+                self.assertEqual(reply["state"], "clarify", reply)
+                self.assertIn(expected, reply["message"])
+                self.assertIsNone(self.service.session(self.sid).proposal)
+
+    def test_model_cannot_lose_compound_conditions_after_a_layer_clarification(self):
+        self.start()
+        self.response = {"clarify": "overlay"}
+        self.assertEqual(self.message()["state"], "clarify")
+        self.response = chain()
+        self.response["steps"][2]["params"]["distance_m"] = 800
+        for _ in range(4):
+            reply = self.message("用 src_002")
+            self.assertEqual(reply["state"], "clarify", reply)
+            self.assertIn("800 米", reply["message"])
+        self.response["steps"][2]["params"]["distance_m"] = 300
+        self.assertEqual(self.message("用 src_002")["state"], "preview")
+
+    def test_historical_refs_are_scoped_to_session_and_every_explicit_ref_is_used(self):
+        self.start()
+        session = self.service.session(self.sid)
+        references = ("art_" + "a" * 24 + "_001", "art_" + "b" * 24 + "_001")
+        for i, ref in enumerate(references):
+            file = self.root / f"historical-{i}.gpkg"
+            file.write_bytes(f"historical run {i}".encode())
+            session.vector_history[ref] = vector_plan.Source(
+                ref, "同名成果", "polygon", "EPSG:32650", file, "published",
+                expected_sha256=hashlib.sha256(file.read_bytes()).hexdigest(),
+            )
+        request = "分别统计 " + " 和 ".join(references) + " 的面积"
+        self.response = {"steps": [step("one", "summarize_area", input=references[0])], "outputs": ["one"]}
+        rejected = self.message(request)
+        self.assertEqual(rejected["state"], "clarify")
+        # Same labels need not be disambiguated when the exact IDs are supplied.
+        self.assertIn("遗漏", rejected["message"])
+        self.response["steps"].append(step("two", "summarize_area", input=references[1]))
+        self.response["outputs"].append("two")
+        preview = self.message(request)
+        self.assertEqual(preview["state"], "preview", preview)
+        self.assertEqual({row["id"] for row in preview["plan"]["evidence"]}, set(references))
+        self.assertNotIn("historical-0.gpkg", json.dumps(self.model_requests[-1]))
+        session.vector_history[references[0]].path.write_bytes(b"changed")
+        self.assertIn("已变更", self.message(request)["message"])
+        self.start()
+        captured = len(self.model_requests)
+        missing = self.message(request)
+        self.assertIn("本会话没有可用成果", missing["message"])
+        self.assertEqual(len(self.model_requests), captured)
+
+    def test_question_keeps_pending_plan_and_edit_replaces_it(self):
+        self.start()
+        preview = self.message()
+        self.assertIn("300 米 → 方案 300 米", preview["plan"]["details"]["核对 · 缓冲距离"])
+        question = self.message("UTM 是等积投影吗？")
+        self.assertEqual(question["pending_proposal_id"], preview["proposal_id"])
+        session = self.service.session(self.sid)
+        self.assertEqual(session.proposal["id"], preview["proposal_id"])
+        self.response = chain()
+        self.response["steps"][2]["params"]["distance_m"] = 800
+        next_plan = self.message("把缓冲距离改为 800 米")
+        self.assertEqual(next_plan["state"], "preview")
+        with self.assertRaisesRegex(ValueError, "过期"):
+            self.service.execute({"session_id": self.sid, "proposal_id": preview["proposal_id"], "confirmation": True})
 
     def test_dangling_type_cycles_extra_ports_arbitrary_options_and_orphans_do_not_execute(self):
         self.start()
@@ -261,7 +338,9 @@ class VectorModelTests(TestCase):
         self.assertEqual(previous["outputs"], ["clipped", "area"])
         self.assertEqual(previous["steps"][2]["params"]["distance_m"], 300)
         self.assertIn(COMPOUND, self.model_requests[-1]["user_turns"])
-        self.assertEqual(self.message("给道路做 300 米缓冲")["state"], "preview")
+        rejected = self.message("给道路做 300 米缓冲")
+        self.assertEqual(rejected["state"], "clarify")
+        self.assertIn("500 米", rejected["message"])
         self.assertIsNone(self.model_requests[-1].get("previous_graph"))
 
     def test_saved_or_startup_model_can_answer_before_project_is_loaded(self):

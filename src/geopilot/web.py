@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 import csv
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -148,6 +148,7 @@ class Session:
     vector_turns: tuple[str, ...] = ()
     vector_graph: dict | None = None
     vector_artifacts: dict = field(default_factory=dict)
+    vector_history: dict = field(default_factory=dict)
     model_enabled: bool = False
     sentinel_turns: tuple[str, ...] = ()
     sentinel_graph: dict | None = None
@@ -203,27 +204,32 @@ class LocalAgent:
         with self.lock:
             self._drop_tested_model(config_id)
 
-    def _probe_model(self, config):
-        from geopilot.agent.providers import ProviderError, probe_api_model
+    def _probe_model(self, config, *, check_interpretation=False):
+        from geopilot.agent.providers import ProviderError, probe_api_model, probe_api_interpretation
 
         if not self._model_test_slots.acquire(blocking=False):
             raise ProviderError("模型测试请求过多，请稍候重试。")
         try:
             probe_api_model(config)
+            return probe_api_interpretation(config) if check_interpretation else None
         finally:
             self._model_test_slots.release()
 
     def test_model(self, body):
         from geopilot.agent.providers import ProviderConfigError, configure_api_model
 
+        check_interpretation = body.get("check_interpretation", False)
+        if type(check_interpretation) is not bool:
+            raise ProviderConfigError("解读测试选项必须为布尔值。")
+        body = {key: value for key, value in body.items() if key != "check_interpretation"}
         if set(body) == {"saved"} and body["saved"] is True:
             config, _ = self._load_saved_model()
-            self._probe_model(config)
-            return {"ok": True, "saved": True}
+            status = self._probe_model(config, check_interpretation=check_interpretation)
+            return {"ok": True, "saved": True, **({"interpretation": status} if status else {})}
         if set(body) != {"endpoint", "model", "api_key"}:
             raise ProviderConfigError("模型测试需要 API 地址、模型名称和 API Key 字段。")
         config = configure_api_model(body["endpoint"], body["model"], body["api_key"])
-        self._probe_model(config)
+        status = self._probe_model(config, check_interpretation=check_interpretation)
         with self.lock:
             now = monotonic()
             for key, model in tuple(self._tested_models.items()):
@@ -239,7 +245,8 @@ class LocalAgent:
             timer.daemon = True
             self._tested_models[config_id] = _TestedModel(config, now + MODEL_TEST_TTL, timer)
             timer.start()
-        return {"ok": True, "config_id": config_id, "expires_in": MODEL_TEST_TTL}
+        return {"ok": True, "config_id": config_id, "expires_in": MODEL_TEST_TTL,
+                **({"interpretation": status} if status else {})}
 
     def _invalidate_saved_sessions(self):
         # Caller holds the profile lock, then takes the session-index lock.
@@ -492,6 +499,7 @@ class LocalAgent:
             s.project, s.inventory, s.qgis, s.demo = project, inventory, qgis, False
             s.baseline = s.proposal = s.drafts = s.last_result = s.accepted_options = s.sentinel_baseline = None
             s.vector_turns, s.sentinel_turns, s.sentinel_graph, s.vector_artifacts = (), (), None, {}
+            s.vector_history.clear()
             s.vector_graph = None
             s.imagery_state.clear()
             s.task_dialogue.reset()
@@ -586,20 +594,41 @@ class LocalAgent:
         with s.lock:
             if s.busy:
                 raise ValueError("当前分析仍在运行。")
-            s.proposal = None
-            explanation = s.model_enabled and (engineering.wants_explanation(prompt) or
-                                               (s.last_result is not None and vector_plan.result_question(prompt.strip())))
+            pending_id = s.proposal["id"] if s.proposal else None
+            explanation = s.model_enabled and engineering.wants_explanation(prompt)
             kind, _ = engineering.route(prompt)
+            result_question = s.last_result is not None and (
+                vector_plan.result_question(prompt.strip())
+                or (explanation and vector_plan.refers_to_previous(prompt)))
+            if kind == "result" or result_question:
+                if s.last_result is not None:
+                    reply = {"state": "guide", "action": "result", "message": s.last_result["message"],
+                             "result": s.last_result["result"], "pending_proposal_id": pending_id}
+                    return (self._describe_reply(s, prompt, reply)
+                            if result_question or prompt.strip().startswith(("解释", "复核")) else reply)
+                return {"state": "guide", "message": "当前对话还没有已完成的成果。",
+                        "pending_proposal_id": pending_id}
+            if answer := gis_knowledge.answer(prompt):
+                return {"state": "guide", "message": answer, "pending_proposal_id": pending_id}
+            if kind in {"guide", "inventory", "vector_guide"}:
+                reply = self._engineering_message(s, prompt, opts)
+                return {**reply, "pending_proposal_id": pending_id}
+            if explanation and kind is None:
+                prior_turns, prior_graph = s.vector_turns, s.vector_graph
+                try:
+                    reply = self._vector_message(s, prompt, opts, explanation=True)
+                finally:
+                    if pending_id is not None:
+                        s.vector_turns, s.vector_graph = prior_turns, prior_graph
+                if reply is not None:
+                    return {**reply, "pending_proposal_id": pending_id}
+            s.proposal = None
             if kind == "cancel":
                 s.sentinel_turns, s.sentinel_graph = (), None
                 s.vector_turns, s.vector_graph = (), None
                 s.imagery_state.clear()
                 return self._describe_reply(s, prompt, self._engineering_message(s, prompt, opts))
-            if kind == "result":
-                reply = self._engineering_message(s, prompt, opts)
-                return self._describe_reply(s, prompt, reply) if explanation and "result" in reply else reply
-            if answer := gis_knowledge.answer(prompt):
-                return {"state": "guide", "message": answer}
+
             if not explanation and (issue := self._intent_issue(s, prompt, kind)):
                 if not s.model_enabled:
                     s.task_dialogue.reset()
@@ -613,6 +642,10 @@ class LocalAgent:
             online_form = s.imagery_state and not prompt.strip() and "task_fields" in opts
             online_followup = (s.imagery_state and prompt.strip() and kind is None
                                and imagery_plan.answers_pending(prompt, s.imagery_state))
+            if not explanation and sentinel_plan.claims_local_scl(prompt):
+                # Explicit local SCL cannot fall back to any no-SCL workflow.
+                s.imagery_state.clear()
+                return self._sentinel_message(s, prompt)
             if not explanation and (imagery_plan.route(prompt) or online_form or online_followup):
                 return self._imagery_message(s, prompt.strip(), opts.get("task_fields", {}))
             if prompt.strip() and not explanation:
@@ -764,12 +797,16 @@ class LocalAgent:
         started = monotonic()
         try:
             reply["assistant_note"] = self._session_planner(s).describe_outcome(prompt, outcome)
+            if "result" in outcome:
+                reply["interpretation_status"] = "verified_metrics"
         except ValueError as exc:
             category, status = (exc.category, exc.http_status) if isinstance(exc, ProviderError) else ("configuration", None)
             LOGGER.warning("Model outcome note unavailable: state=%s task=%s category=%s http_status=%s elapsed_ms=%d",
                            outcome["state"], outcome.get("task") or outcome.get("result", {}).get("task"),
                            category, status, (monotonic() - started) * 1000)
             if reply.get("action") == "result":
+                reply["interpretation_status"] = "local_fallback"
+                reply["message"] += "\n模型解读未通过，以上数值来自本机运行。"
                 reply["starters"] = [{"label": "重试模型解读", "prompt": "解释上次结果"}]
         return reply
 
@@ -820,8 +857,10 @@ class LocalAgent:
         from geopilot.remote_sensing._runtime import RasterProcessingError
 
         kind, _ = engineering.route(prompt)
-        explicit = kind in {None, "ndvi_change", "remote_choice"} and sentinel_plan.route(prompt)
-        missing_scope = not explicit and kind == "ndvi_change" and sentinel_plan.asks_for_scl(prompt)
+        claimed = sentinel_plan.claims_local_scl(prompt)
+        explicit = (kind in {None, "ndvi_change", "remote_choice"} and sentinel_plan.route(prompt)
+                    or (claimed and bool(sentinel_plan._FIELD_STATS.search(prompt.casefold()))))
+        missing_scope = not explicit and claimed
         baseline = s.sentinel_baseline
         prior_graph = s.sentinel_graph
         local_edit = None
@@ -849,16 +888,20 @@ class LocalAgent:
             s.sentinel_graph = None
         s.task_dialogue.reset()
         s.vector_turns, s.vector_graph, s.drafts = (), None, None
-        turns = (*s.sentinel_turns, prompt.strip())[-3:] if followup else (prompt.strip(),)
-        if missing_scope:
-            planner.validate_turns(turns)
-            s.sentinel_turns = turns
-            reply = {"state": "clarify", "message": "本地 SCL 流程会按研究区及地块统计共同覆盖率。请指定地块图层，"
-                     "或使用已带有效掩膜的影像进行基础双期 NDVI 比较。"}
-            return self._describe_reply(s, prompt, reply, task=sentinel_plan.TASK)
+        turns = (*s.sentinel_turns, prompt.strip()) if followup else (prompt.strip(),)
+        if len(turns) > 3:
+            turns = (turns[0], *turns[-2:])
         assets, omitted, project_sig = sentinel_plan.catalog(s.project, s.inventory, s.qgis)
         local_rows = sentinel_plan.evidence(assets, local=True)
         extra = {"candidates": local_rows[:40], "excluded": omitted}
+        s.sentinel_turns = turns
+        try:
+            requirements = sentinel_plan.explicit_requirements(turns, assets)
+        except ValueError as error:
+            return {"state": "clarify", "message": str(error), **extra}
+        if missing_scope:
+            return {"state": "clarify", "message": "已保留各期 SCL 掩膜要求。请指定研究区和地块图层，"
+                    "以便统计共同覆盖率；不会自动改用内部掩膜或 NoData。", **extra}
         if problem := sentinel_plan.missing(assets):
             return self._describe_reply(s, prompt, {"state": "clarify", "message": problem, **extra}, task=sentinel_plan.TASK)
         previous = prior_graph if followup else None
@@ -876,6 +919,7 @@ class LocalAgent:
             return reply if local_edit is None else self._describe_reply(s, prompt, reply, task=sentinel_plan.TASK)
         try:
             plan = sentinel_plan.compile_plan(response, assets)
+            checks = sentinel_plan.check_requirements(plan, assets, requirements)
             review = sentinel_plan.review(plan, assets, s.qgis)
         except (OSError, ValueError, RasterProcessingError) as error:
             message = str(error)[:500]
@@ -892,6 +936,7 @@ class LocalAgent:
                      and baseline["plan"].id_field == plan.id_field and baseline["plan"].threshold == plan.threshold
                      and baseline["plan"].cutoff != plan.cutoff)
         confirmed = sentinel_plan.preview(plan, assets, review, reuse=reuse)
+        confirmed["details"].update(checks)
         if local_edit is not None:
             confirmed["details"]["方案来源"] = "继承上一个已校验的方案，按本轮指令更新阈值"
         pid = uuid4().hex
@@ -916,12 +961,20 @@ class LocalAgent:
         follow_up = explanation or vector_plan.follows_previous(normalized, sources)
         if not follow_up:
             s.vector_graph = None
-        turns = (*s.vector_turns, prompt.strip())[-3:] if follow_up else (prompt.strip(),)
+        turns = (*s.vector_turns, prompt.strip()) if follow_up else (prompt.strip(),)
+        if len(turns) > 3:
+            turns = (turns[0], *turns[-2:])
         recent = None
         refers_to_previous = any(vector_plan.refers_to_previous(turn) for turn in turns)
+        explicit_references = tuple(dict.fromkeys(ref for turn in turns for ref in vector_plan.artifact_references(turn)))
+        unavailable = [ref for ref in explicit_references if ref not in s.vector_history]
+        if unavailable:
+            return {"state": "clarify", "message": "本会话没有可用成果：" + "、".join(unavailable)
+                    + "。请从本会话的成果卡片选择编号。"}
+        sources.update({ref: s.vector_history[ref] for ref in explicit_references})
         if refers_to_previous:
             sources.update(s.vector_artifacts)
-        if (refers_to_previous or explanation) and s.last_result:
+        if (refers_to_previous and not explicit_references or explanation) and s.last_result:
             recent = self._result_context(s.last_result["result"])
         compiled, compile_error = None, None
         for correction in (False, True):
@@ -931,7 +984,7 @@ class LocalAgent:
                                                       correct_unknown_reference=correction)
             if explanation or not sources or "steps" not in response:
                 break
-            if refers_to_previous and not s.vector_artifacts:
+            if refers_to_previous and not (s.vector_artifacts or explicit_references):
                 return {"state": "clarify", "message": "本轮还没有可以参与矢量解算的上次成果。请先生成矢量文件，或指定一个工程图层。"}
             try:
                 compiled = vector_plan.compile_plan(response, s.inventory["working_crs"], sources,
@@ -944,6 +997,9 @@ class LocalAgent:
                 compile_error = error
             break
         s.vector_turns = turns
+        if (not explanation and sources and vector_plan.requires_buffer(prompt) and "steps" not in response
+                and not (set(response) <= {"clarify", "question"} and "clarify" in response)):
+            return {"state": "clarify", "message": "本轮明确要求了缓冲距离，模型没有给出对应的矢量方案。请核对图层后重试。"}
         if set(response) == {"answer"}:
             return {"state": "guide", "message": response["answer"]}
         if (set(response) in ({"clarify"}, {"clarify", "question"}) and type(response["clarify"]) is str
@@ -985,8 +1041,12 @@ class LocalAgent:
             if compiled is None:
                 raise ValueError("请明确要处理的图层、分析步骤和期望成果。")
             workflow, preview = compiled
+            if not set(explicit_references) <= {source.id for source in workflow.datasets}:
+                raise ValueError("方案遗漏了明确引用的历史成果，请按成果编号重新规划。")
+            vector_plan.verify_distance_revision(s.vector_graph, response, prompt)
             if any(vector_plan.road_buffer_request(turn, sources) for turn in reversed(turns)):
                 vector_plan.check_road_buffer(preview)
+            preview["details"].update(vector_plan.task_checks(turns, preview, sources))
             workflow = vector_plan.bind_confirmed_sources(workflow, sources, preview)
         except ValueError as error:
             return {"state": "clarify", "message": str(error)[:1000],
@@ -1175,6 +1235,28 @@ class LocalAgent:
                 raise ValueError("本会话中没有该任务。")
             return s.jobs[jid]
 
+    @staticmethod
+    def _failure_recovery(error, *, online=False):
+        message = str(error).casefold()
+        if any(token in message for token in ("已变更", "has changed", "changed since", "stale", "digest mismatch")):
+            return ({"code": "stale", "action": "replan", "label": "重新检查影像条件",
+                     "guidance": "重新核对场景与范围，再生成新方案。"} if online else
+                    {"code": "stale", "action": "project", "label": "打开工程设置",
+                     "guidance": "原确认已失效，请重新加载工程。若改动的是历史成果，应重新生成该成果。"})
+        if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)) or any(
+            token in message for token in ("timed out", "timeout", "超时", "http 429", "temporarily unavailable")
+        ):
+            return {"code": "temporary", "action": "replan", "label": "恢复上次指令",
+                    "guidance": "可能是超时或临时服务故障。检查工具或网络后重新生成并确认方案。"}
+        if isinstance(error, PermissionError) or any(
+            token in message for token in ("permission denied", "access is denied", "no space", "磁盘空间", "拒绝访问",
+                                            "qgis_process not found", "qml not found", "qgis ltr 安装目录")
+        ):
+            return {"code": "environment", "action": "project", "label": "打开工程设置",
+                    "guidance": "检查 QGIS 路径、输出目录权限和可用磁盘空间。"}
+        return {"code": "analysis", "action": "replan", "label": "恢复上次指令",
+                "guidance": "核对日志、输入和参数，再生成新方案；不会重复执行旧方案。"}
+
     def _run(self, session, jid, revision, proposal):
         sentinel = proposal.get("task") == sentinel_plan.TASK
         online = proposal.get("task") == imagery_plan.TASK
@@ -1192,7 +1274,8 @@ class LocalAgent:
                 if result["delta_m2"] is not None:
                     message += f" 比上一版 {result['delta_m2']:+,.2f} m²。"
         except Exception as exc:
-            reply = {"state": "failed", "message": str(exc)[:2200] or "分析失败。"}
+            reply = {"state": "failed", "message": str(exc)[:2200] or "分析失败。",
+                     "recovery": self._failure_recovery(exc, online=online)}
             with session.lock:
                 session.jobs[jid] = reply
                 if proposal.get("reuse_rejected"):
@@ -1211,7 +1294,14 @@ class LocalAgent:
                 published = proposal.get("published_vectors", {})
                 if published:
                     session.vector_artifacts = published
-                    if any(source.id.startswith("prev_") for source in proposal["workflow"].datasets):
+                    for entry in result["artifacts"]:
+                        if ref := entry.get("reference_id"):
+                            source = published[entry["reuse_id"]]
+                            session.vector_history[ref] = replace(source, handle=ref, label=entry["label"])
+                    # Keep recent handles in memory; immutable local snapshots remain on disk.
+                    while len(session.vector_history) > 128:
+                        session.vector_history.pop(next(iter(session.vector_history)))
+                    if any(source.id.startswith(("prev_", "art_")) for source in proposal["workflow"].datasets):
                         session.vector_turns, session.vector_graph = (), None
             if sentinel:
                 session.sentinel_baseline = proposal["sentinel_result"]
@@ -1379,8 +1469,10 @@ class LocalAgent:
 
     @staticmethod
     def _vector_result(run, directory, preview, working_crs):
+        from hashlib import sha256
         from geopilot.execution.cache import sha256_file
 
+        prefix = sha256(run.run_id.encode("utf-8")).hexdigest()[:24]
         artifacts, metrics, published, area_summaries = [], {}, {}, []
         for i, row in enumerate(preview["outputs"], 1):
             artifact = run.outputs[row["id"]]
@@ -1389,6 +1481,7 @@ class LocalAgent:
             if artifact.kind in VECTOR:
                 handle = f"prev_{i:03d}"
                 entry["reuse_id"] = handle
+                entry["reference_id"] = f"art_{prefix}_{i:03d}"
                 # Keep a separate hash-checked copy outside the run workspace. The
                 # scheduler never accepts its active run or cache tree as input.
                 snapshot = directory / "published-vectors" / run.run_id / (handle + ".gpkg")
@@ -1410,11 +1503,13 @@ class LocalAgent:
                 area_summaries.append(f"「{row['label']}」统计 {report['feature_count']:,} 个要素，"
                                       f"投影平面面积合计 {report['area_m2']:,.2f} m²。")
         confirmed = run.manifest.with_name("confirmed-plan.json")
-        _write(confirmed, {"schema_version": 1, "run_id": run.run_id, **preview})
+        refs = [{key: entry[key] for key in ("reference_id", "step_id", "sha256")}
+                for entry in artifacts if "reference_id" in entry]
+        _write(confirmed, {"schema_version": 1, "run_id": run.run_id, **preview, "artifact_references": refs})
         artifacts.append({"label": "已确认方案与输入证据", "path": str(confirmed)})
         artifacts.append({"label": "运行清单", "path": str(run.manifest)})
         reused = sum(node.status == "reused" for node in run.nodes)
-        result = {"task": vector_plan.TASK, "title": vector_plan.TITLE, "artifacts": artifacts,
+        result = {"task": vector_plan.TASK, "title": vector_plan.TITLE, "artifacts": artifacts, "run_id": run.run_id,
                   "metrics": metrics, "reused": reused}
         message = f"矢量工具链已完成，共 {len(run.outputs)} 项分析成果，复用 {reused} 个已校验节点。"
         if area_summaries:

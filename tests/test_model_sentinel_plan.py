@@ -1,5 +1,6 @@
 """Model authority and schema tests for the Sentinel browser graph."""
 import copy
+from dataclasses import replace
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -86,6 +87,40 @@ class SentinelPlanningTests(TestCase):
         invalid = source | {"outputs": ["change", "early"]}
         with self.assertRaises(ValueError):
             sentinel_plan.compile_plan(invalid, self.assets)
+
+    def test_explicit_cross_date_mask_cannot_fall_back_to_basic_ndvi(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        service = LocalAgent(directory)
+        self.addCleanup(service.close)
+        planner = ModelPlanner(lambda _: self.fail("explicit SCL conflict should stop before a provider call"))
+        self.assets.update({
+            key: replace(self.assets[key], path=Path(name + ".tif"))
+            for key, name in (("s2_003", "scene_a"), ("s2_004", "scl_a"),
+                              ("s2_005", "scene_b"), ("s2_006", "scl_b"))
+        })
+        session = Session(directory / "project.qgs", directory, directory, {"layers": []},
+                          planner, False, model_enabled=True)
+        service.sessions["sample"] = session
+        self.enterContext(patch("geopilot.agent.sentinel_plan.catalog", return_value=(self.assets, [], None)))
+        reply = service.message({"session_id": "sample", "text":
+            "早期 2024-06-01 使用 scene_a 和 scl_b；晚期 2024-07-01 使用 scene_b 和 scl_a，按 PIN 统计。请按指定错配执行。"})
+        self.assertEqual(reply["state"], "clarify")
+        for token in ("SCL 错配", "2024-06-01", "2024-07-01", "pair_01", "pair_02", "不会自动改用"):
+            self.assertIn(token, reply["message"])
+        self.assertNotIn("fields", reply)
+        self.assertIsNone(session.proposal)
+
+    def test_verified_graph_must_preserve_explicit_field_and_thresholds(self):
+        original = graph(self.rows)
+        plan = sentinel_plan.compile_plan(original, self.assets)
+        req = sentinel_plan.explicit_requirements([PROMPT], self.assets)
+        self.assertIn("核对 · 变化阈值", sentinel_plan.check_requirements(plan, self.assets, req))
+        with self.assertRaisesRegex(ValueError, "PIN"):
+            sentinel_plan.check_requirements(plan, self.assets, sentinel_plan.explicit_requirements(
+                ["两期 SCL 掩膜后按 PIN 统计"], self.assets))
+        with self.assertRaisesRegex(ValueError, "0.32"):
+            edited = sentinel_plan.compile_plan(graph(self.rows, threshold=0.32), self.assets)
+            sentinel_plan.check_requirements(edited, self.assets, req)
 
     def test_missing_catalog_evidence_is_local(self):
         partial = {k: a for k, a in self.assets.items() if k != "s2_006"}

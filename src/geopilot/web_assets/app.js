@@ -236,7 +236,7 @@ async function testModel() {
   busy(true);
   modelStatus("正在向你填写的地址发送测试…");
   try {
-    const data = await request("/model/test", { endpoint, model, api_key: apiKey }, 60000);
+    const data = await request("/model/test", { endpoint, model, api_key: apiKey, check_interpretation: true }, 120000);
     if (data.ok !== true || typeof data.config_id !== "string" || !data.config_id) throw new Error("missing-config");
     const seconds = Math.max(1, Math.min(600, Number(data.expires_in) || 600));
     state.modelConfig = data.config_id;
@@ -246,7 +246,9 @@ async function testModel() {
       modelStatus("测试已过期。新建 API 会话前请重新测试。");
       controls();
     }, seconds * 1000);
-    modelStatus("测试通过。请在 " + Math.ceil(seconds / 60) + " 分钟内应用到当前对话，或保存配置。", "success");
+    const outcome = data.interpretation === "passed" ? "指标解读测试通过。" :
+      data.interpretation === "unavailable" ? "模型解读不可用，仍可查看本机结果。" : "";
+    modelStatus("规划测试通过。" + outcome + "请在 " + Math.ceil(seconds / 60) + " 分钟内应用到当前对话，或保存配置。", "success");
   } catch (error) {
     // Display only locally defined, exact service errors; never reflect provider response text.
     const safe = new Set([
@@ -563,6 +565,7 @@ async function newChat() {
     const root = $("qgis-root").value.trim();
     const data = await request("/session", { standalone: true, model, ...(root ? { qgis_root: root } : {}) });
     state.session = data.session_id;
+    state.lastAnalysisIntent = "";
     state.sessionMode = data.model_mode;
     state.project = false;
     state.proposal = null;
@@ -618,6 +621,7 @@ async function loadProject(demo) {
     const data = await request("/session", payload, 120000);
     if (typeof data.session_id !== "string" || !data.session_id) throw new Error("本机服务未返回工程会话");
     state.session = data.session_id;
+    state.lastAnalysisIntent = "";
     state.project = true;
     state.sessionMode = data.model_mode || model;
     const usedModel = model === "api" ? "自定义 API" : modelLabel(state.sessionMode);
@@ -673,7 +677,56 @@ const planValues = {
   suitability: "多条件选址", area_desc: "面积从大到小", largest_area_first: "面积从大到小",
 };
 
-function showPreview(data) {
+function renderAoi(card, aoi) {
+  const bbox = aoi?.bbox;
+  const valid = (v) => Array.isArray(v) && v.length === 4 && v.every(Number.isFinite) &&
+    v[0] >= -180 && v[2] <= 180 && v[1] >= -90 && v[3] <= 90 && v[0] < v[2] && v[1] < v[3];
+  if (aoi?.crs !== "EPSG:4326" || !valid(bbox)) return;
+  const [w, s, e, n] = bbox;
+  const scenes = (Array.isArray(aoi.catalog_extents) ? aoi.catalog_extents : []).slice(0, 2)
+    .filter((scene) => ["A", "B"].includes(scene?.period) && valid(scene.bbox));
+  const all = [bbox, ...scenes.map((scene) => scene.bbox)];
+  const west = Math.min(...all.map((b) => b[0])), east = Math.max(...all.map((b) => b[2]));
+  const south = Math.min(...all.map((b) => b[1])), north = Math.max(...all.map((b) => b[3]));
+  const dx = Math.max(0.01, Math.cos((north + south) * Math.PI / 360));
+  const scale = Math.min(270 / ((east - west) * dx), 98 / (north - south));
+  if (!Number.isFinite(scale)) return;
+  function shape([left, bottom, right, top]) {
+    return {x: 180 + (left - (west + east) / 2) * dx * scale,
+      y: 68 - (top - (south + north) / 2) * scale, width: (right - left) * dx * scale,
+      height: (top - bottom) * scale};
+  }
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 360 136");
+  svg.setAttribute("width", "100%");
+  svg.setAttribute("height", "144");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "正北朝上的 WGS84 研究范围矩形示意");
+  function draw(name, attrs) {
+    const el = document.createElementNS(ns, name);
+    for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, value);
+    svg.append(el);
+  }
+  for (let gx = 20; gx < 360; gx += 32) draw("line", {x1: gx, x2: gx, y1: 8, y2: 126, stroke: "currentColor", opacity: 0.15});
+  for (let gy = 16; gy < 136; gy += 22) draw("line", {x1: 10, x2: 350, y1: gy, y2: gy, stroke: "currentColor", opacity: 0.15});
+  for (const scene of scenes) {
+    draw("rect", {...shape(scene.bbox), fill: "none", stroke: scene.period === "A" ? "#4365b4" : "#945831",
+      "stroke-width": 2, "stroke-dasharray": scene.period === "A" ? "8 4" : "2 4"});
+  }
+  const region = shape(bbox);
+  draw("rect", {...region, fill: "#168c82", "fill-opacity": 0.27, stroke: "#168c82", "stroke-width": 2});
+  if (Math.min(region.width, region.height) < 3) {
+    draw("circle", {cx: region.x + region.width / 2, cy: region.y + region.height / 2, r: 3, fill: "#168c82"});
+  }
+  const figure = make("figure", "aoi-preview");
+  const legend = scenes.length ? "；虚线为目录标注的场景外包矩形（A 蓝长线，B 棕短线），不代表有效像元覆盖" : "";
+  figure.append(svg, make("figcaption", "caption",
+    "绿色研究区 · 西 " + w + "° / 南 " + s + "° / 东 " + e + "° / 北 " + n + "°。WGS84，北向上，无底图" + legend + "。"));
+  card.append(figure);
+}
+
+function showPreview(data, intent = "") {
   const id = data.proposal_id;
   if (typeof id !== "string" || !id) {
     tell("本机服务没有返回可确认的方案编号。请重新发送指令。", "error");
@@ -699,6 +752,7 @@ function showPreview(data) {
     if (display) rows.append(make("li", "", roles[role] + "图层：" + display));
   }
   if (rows.childNodes.length) card.append(rows);
+  renderAoi(card, data.plan?.aoi);
   renderVectorPlan(card, data.plan);
   const buttons = make("div", "proposal-actions");
   const confirm = make("button", "button button-primary", "确认并执行");
@@ -709,7 +763,7 @@ function showPreview(data) {
   card.append(buttons, status);
   transcript.append(card);
   scrollThread();
-  state.proposal = { id, confirm, revise, status };
+  state.proposal = { id, confirm, revise, status, intent };
   confirm.addEventListener("click", () => execute(id));
   revise.addEventListener("click", () => {
     if (state.busy || state.proposal?.id !== id) return;
@@ -783,6 +837,7 @@ function renderTaskForm(data) {
       }
       control.value = field.value ?? "";
     }
+    if (field.origin) label.append(make("small", "caption", field.origin));
     grid.append(label);
   }
   form.append(grid);
@@ -818,7 +873,6 @@ async function sendMessage(raw, source = "text") {
   const options = state.project ? collectOptions() : {};
   if (state.taskForm) options.task_fields = collectTaskFields();
   if (source === "remote-demo") options.remote_demo = true;
-  retire("已由后续指令替代。");
   if (source !== "resume") {
     tell(intent || (source === "remote-demo" ? "使用合成影像" : "已补充任务信息"), "user");
     if (intent) input.value = "";
@@ -827,7 +881,8 @@ async function sendMessage(raw, source = "text") {
   busy(true);
   try {
     const data = await request("/message", { session_id: state.session, text: intent, options }, 120000);
-    if (data.state !== "guide" || data.action === "cancel") {
+    if (state.proposal && data.pending_proposal_id !== state.proposal.id) retire("已由后续指令替代。");
+    if (!data.pending_proposal_id && (data.state !== "guide" || data.action === "cancel")) {
       state.taskForm?.remove();
       state.taskForm = null;
     }
@@ -859,6 +914,7 @@ async function sendMessage(raw, source = "text") {
         transcript.append(details);
         $("project-layers").open = true;
       } else if (data.fields) {
+        if (intent) state.lastAnalysisIntent = intent;
         renderTaskForm(data);
       } else if (state.project && data.needs?.length) {
         $("project-layers").open = $("bindings").open = true;
@@ -869,7 +925,8 @@ async function sendMessage(raw, source = "text") {
       }
     } else if (data.state === "preview") {
       tell(replyText(data, "请核对下面的执行方案。"));
-      showPreview(data);
+      showPreview(data, intent || state.lastAnalysisIntent || "");
+      if (intent) state.lastAnalysisIntent = intent;
     } else {
       tell(replyText(data, "请描述要完成的任务。"));
       if (data.starters?.length) {
@@ -923,14 +980,14 @@ async function execute(id) {
   } finally {
     busy(false);
   }
-  if (state.job) watchJob(state.job);
+  if (state.job) watchJob(state.job, proposal.intent);
 }
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function watchJob(job) {
+async function watchJob(job, intent = "") {
   if (state.job !== job) return;
   const query = new URLSearchParams({ session_id: state.session, job_id: job });
   let errors = 0;
@@ -971,7 +1028,21 @@ async function watchJob(job) {
       state.job = "";
       flag("chat-state", "执行失败", "error");
       flag("result-state", "本轮未完成", "error");
-      tell(replyText(data, text(data.error) || "本轮没有生成可用成果。请检查参数后再试。"), "error");
+      const note = tell(replyText(data, text(data.error) || "本轮没有生成可用成果。请检查参数后再试。"), "error");
+      const recovery = data.recovery || {};
+      if (recovery.guidance) note.append(make("p", "caption", recovery.guidance));
+      if (recovery.action === "project" || (recovery.action === "replan" && intent)) {
+        const next = make("button", "button button-secondary", recovery.action === "project" ?
+          "打开工程设置" : "恢复上次指令");
+        next.type = "button";
+        const sid = state.session;
+        next.addEventListener("click", () => {
+          if (sid !== state.session || state.busy || state.job) return;
+          if (recovery.action === "project") showProjectSettings();
+          else { input.value = intent; input.focus(); }
+        });
+        note.append(next);
+      }
       controls();
       return;
     }
@@ -986,7 +1057,7 @@ async function watchJob(job) {
   retry.addEventListener("click", () => {
     retry.remove();
     flag("chat-state", "正在查询", "working");
-    watchJob(job);
+    watchJob(job, intent);
   }, { once: true });
   card.append(retry);
   scrollThread();
@@ -1067,14 +1138,26 @@ function showTaskResult(result) {
   if (result.task === "vector_plan") {
     const reusable = (result.artifacts || []).filter((artifact) => artifact.reuse_id);
     if (reusable.length) panel.append(make("p", "caption",
-      "在本次对话中可继续使用：" + reusable.map((artifact) =>
-        artifact.label + "（" + artifact.step_id + " / " + artifact.reuse_id + "）").join("；")));
+      "最近成果可用简称：" + reusable.map((artifact) =>
+        artifact.label + "（" + artifact.step_id + " / " + artifact.reuse_id + "）").join("；")
+        + "。跨轮请用下方「引用此成果」。"));
     panel.append(make("p", "caption", "复用已校验节点：" + (result.reused || 0)));
   }
   const list = make("ul", "artifact-list");
   for (const artifact of result.artifacts || []) {
     const row = make("li");
     const path = make("code", "", artifact.path);
+    if (/^art_[a-f0-9]{24}_\d{3}$/.test(artifact.reference_id || "")) {
+      const use = make("button", "button button-secondary", "引用此成果");
+      use.type = "button";
+      use.title = artifact.reference_id;
+      use.addEventListener("click", () => {
+        const prior = input.value.trim();
+        input.value = (prior ? prior + " " : "") + artifact.reference_id;
+        input.focus();
+      });
+      row.append(use);
+    }
     const copy = make("button", "button button-secondary", "复制路径");
     copy.type = "button";
     copy.setAttribute("aria-label", "复制" + artifact.label + "路径");

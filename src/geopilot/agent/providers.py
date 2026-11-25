@@ -223,7 +223,26 @@ class ModelPlanner:
                 raise ProviderError("模型没有返回可显示的 GIS 答复，请换一种说法重试。")
         return result, {row["id"]: row["label"] for row in metadata}
 
+    def _describe_verified_result(self, text, outcome):
+        from geopilot.agent import result_notes
+
+        metrics = result_notes.catalog(outcome["result"])
+        if not metrics:
+            return "本次运行没有可供解读的数值，请查看本机成果和运行记录。"
+        request = {"outcome": outcome, "verified_metrics": {key: row[0] for key, row in metrics.items()}}
+        if text.strip() and len(text) <= _MAX_TEXT and self._safe_prose(text):
+            request["user_turns"] = (text.strip(),)
+        result = self._tool_graph(result_notes.SYSTEM, request)
+        selected = result.get("metrics")
+        if (set(result) != {"metrics"} or type(selected) is not list or not 1 <= len(selected) <= 5
+                or any(type(key) is not str or key not in metrics for key in selected)
+                or len(set(selected)) != len(selected)):
+            raise ProviderError("模型解读没有引用有效的本机指标", category="outcome_schema")
+        return "\n".join(result_notes.render(*metrics[key]) for key in selected)
+
     def describe_outcome(self, text, outcome):
+        if "result" in outcome:
+            return self._describe_verified_result(text, outcome)
         request = {"outcome": outcome}
         if text.strip() and len(text) <= _MAX_TEXT and self._safe_prose(text):
             request["user_turns"] = (text.strip(),)
@@ -371,6 +390,18 @@ def probe_api_model(config: IntentModelConfig) -> None:
     proposal = api_model_planner(config).propose(_MODEL_CHECK_TEXT, has_baseline=False)
     if proposal != _MODEL_CHECK_PLAN:
         raise ProviderError("模型没有返回预期的结构化测试方案，请检查模型的 JSON 输出能力。")
+
+
+def probe_api_interpretation(config: IntentModelConfig) -> str:
+    """Check the result schema independently; never send project content."""
+    try:
+        api_model_planner(config).describe_outcome("解释面积", {
+            "state": "guide", "action": "result",
+            "result": {"task": "summarize_area", "metrics": {"面积（m²）": 12.5}},
+        })
+    except ProviderError:
+        return "unavailable"
+    return "passed"
 
 
 @dataclass(frozen=True)

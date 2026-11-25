@@ -80,7 +80,8 @@ class BrowserAgentAcceptance(TestCase):
                 headers.pop(key, None)
             else:
                 headers[key] = value
-        code, _, raw = self._request("POST", f"/api/v1/{action}", json.dumps(body).encode("utf-8"), headers)
+        payload = json.dumps(body).encode("utf-8") if body is not None else b""
+        code, _, raw = self._request("POST", f"/api/v1/{action}", payload, headers)
         data = json.loads(raw)
         self.assertEqual(code, status, data)
         return data
@@ -139,9 +140,9 @@ class BrowserAgentAcceptance(TestCase):
         completed = self.service.job(sid, job["job_id"])
         self.assertIn("已保存面图层", completed["message"])
         self.assertFalse(any("outcome" in request for request in seen))
-        with self.assertLogs("geopilot.web", level="WARNING") as logs:
-            fallback = self._post("message", {"session_id": sid, "text": "解释上次结果"})
-        self.assertIn("category=invalid_json", logs.output[0])
+        fallback = self._post("message", {"session_id": sid, "text": "解释上次结果"})
+        self.assertIn("没有可供解读的数值", fallback["assistant_note"])
+        self.assertFalse(any("outcome" in request for request in seen))
         self.assertEqual(fallback["result"], result)
         self.assertEqual(fallback["message"], completed["message"])
         self.assertNotIn("private-row-value", json.dumps(seen))
@@ -163,9 +164,12 @@ class BrowserAgentAcceptance(TestCase):
             requests.append(request)
             if "outcome" in request:
                 graph = {"answer": "可在成果面板核对几何与面积。"}
-            elif request["user_turns"][-1] == COMPOUND:
+            elif request["user_turns"][-1] in {COMPOUND, COMPOUND.replace("300", "200")}:
                 handles = {layer["label"]: layer["id"] for layer in request["layers"]}
                 graph = chain(handles["roads"], handles["study_area"])
+                graph["steps"][2]["params"]["distance_m"] = 200 if "200" in request["user_turns"][-1] else 300
+            elif (historical := [row["id"] for row in request["layers"] if row["id"].startswith("art_")]):
+                graph = {"steps": [step("old_area", "summarize_area", input=historical[0])], "outputs": ["old_area"]}
             else:
                 self.assertTrue(any(row.get("previous_result") for row in request["layers"]))
                 graph = {"steps": [step("reuse_area", "summarize_area", input="prev_001")],
@@ -190,6 +194,9 @@ class BrowserAgentAcceptance(TestCase):
         self.assertEqual([row["id"] for row in preview["plan"]["outputs"]], ["clipped", "area"])
         self.assertNotIn("roads.geojson", json.dumps(requests[0]))
         self.assertNotIn("prev_001", json.dumps(requests[0]))
+        guide = self._post("message", {"session_id": sid, "text": "UTM 是等积投影吗？"})
+        self.assertEqual(guide["state"], "guide")
+        self.assertEqual(guide["pending_proposal_id"], preview["proposal_id"])
         body = {"session_id": sid, "proposal_id": preview["proposal_id"], "confirmation": True}
         self._post("execute", {**body, "confirmation": False}, status=400)
         task = self._post("execute", body)
@@ -224,6 +231,30 @@ class BrowserAgentAcceptance(TestCase):
         })["job_id"])
         self.assertEqual(replayed["reused"], 5)
         self.assertNotEqual(replayed["artifacts"][0]["path"], str(paths["clipped"]))
+        old_id = next(row["reference_id"] for row in result["artifacts"] if row.get("step_id") == "clipped")
+        narrower = self._post("message", {"session_id": sid, "text": COMPOUND.replace("300", "200")})
+        latest = self._wait_for_job(sid, self._post("execute", {
+            "session_id": sid, "proposal_id": narrower["proposal_id"], "confirmation": True,
+        })["job_id"])
+        new_id = next(row["reference_id"] for row in latest["artifacts"] if row.get("step_id") == "clipped")
+        self.assertLess(latest["metrics"]["area · 面积（m²）"], 900_000)
+        self.assertNotEqual(old_id, new_id)
+        self.assertNotEqual(session.vector_history[old_id].expected_sha256, session.vector_history[new_id].expected_sha256)
+        self.assertEqual(confirmed["artifact_references"][0]["reference_id"], old_id)
+        pending = self._post("message", {"session_id": sid, "text": COMPOUND})
+        with patch.object(self.service, "_execute_engineering", side_effect=TimeoutError("tool timed out")):
+            failed_job = self._post("execute", {"session_id": sid, "proposal_id": pending["proposal_id"],
+                                               "confirmation": True})
+            failed = self._wait_for_job(sid, failed_job["job_id"], expected="failed")
+        self.assertEqual(failed["recovery"]["code"], "temporary")
+        historic = self._post("message", {"session_id": sid, "text": f"统计 {old_id} 的面积"})
+        self.assertEqual(historic["state"], "preview", historic)
+        self.assertEqual(historic["plan"]["evidence"][0]["id"], old_id)
+        self.assertNotIn(new_id, json.dumps(requests[-1]))
+        calculated = self._wait_for_job(sid, self._post("execute", {
+            "session_id": sid, "proposal_id": historic["proposal_id"], "confirmation": True,
+        })["job_id"])
+        self.assertAlmostEqual(calculated["metrics"]["old_area · 面积（m²）"], 900_000, places=4)
 
         stale = self._post("message", {"session_id": sid, "text": COMPOUND})
         road = session.project.parent / "roads.geojson"
@@ -233,9 +264,9 @@ class BrowserAgentAcceptance(TestCase):
         })["job_id"], expected="failed")
         self.assertIn("已变更", failed["message"])
         runs = session.workspace / "tasks" / "runs"
-        self.assertEqual(len(list(runs.glob("*/*/run.json"))), 3)
-        self.assertEqual(len(list((runs / "summarize-area").glob("*/statistics/area_statistics.json"))), 1)
-        self.assertEqual(len(list((runs / "vector-chain").glob("*/statistics/area_statistics.json"))), 2)
+        self.assertEqual(len(list(runs.glob("*/*/run.json"))), 5)
+        self.assertEqual(len(list((runs / "summarize-area").glob("*/statistics/area_statistics.json"))), 2)
+        self.assertEqual(len(list((runs / "vector-chain").glob("*/statistics/area_statistics.json"))), 3)
 
     def test_model_sentinel_parcels_real_qgis_stale_gate_and_cutoff_reuse(self):
         import csv
@@ -257,7 +288,8 @@ class BrowserAgentAcceptance(TestCase):
             request = json.loads(messages[1]["content"])
             requests.append(request)
             if "outcome" in request:
-                return json.dumps({"answer": "可在当前卡片核对地块覆盖口径。"})
+                return json.dumps({"metrics": ["metric_01"]} if "result" in request["outcome"]
+                                  else {"answer": "可在当前卡片核对地块覆盖口径。"})
             if request.get("recent_result"):
                 return json.dumps({"answer": "覆盖率以共同有效像元为分子。"})
             cutoff = 0.50 if request["user_turns"][-1].startswith("把") else 0.70
@@ -301,12 +333,13 @@ class BrowserAgentAcceptance(TestCase):
 
         answer = self._post("message", {"session_id": sid, "text": "解释一下刚才的结果"})
         self.assertEqual(answer["state"], "guide")
-        recent = requests[-1]["recent_result"]
+        self.assertEqual(answer["interpretation_status"], "verified_metrics")
+        recent = requests[-1]["outcome"]["result"]
         self.assertEqual(recent["parcel_coverage"], {"total": 2, "assessed": 2, "below_cutoff": 1, "no_grid": 0})
         self.assertEqual(recent["pixel_classes"], {"increase": 3, "stable": 5, "decrease": 1})
         terse = self._post("message", {"session_id": sid, "text": "那覆盖率是多少？"})
         self.assertEqual(terse["state"], "guide")
-        self.assertEqual(requests[-1]["recent_result"], recent)
+        self.assertEqual(requests[-1]["outcome"]["result"], recent)
         self.assertEqual(self._post("message", {"session_id": sid, "text": "取消"})["action"], "cancel")
 
         request_count = len(requests)
@@ -434,7 +467,9 @@ class BrowserAgentAcceptance(TestCase):
             {"X-GeoPilot-Token": "wrong"},
         ):
             with self.subTest(overrides=overrides):
-                self._post("session", {"demo": True}, status=403, overrides=overrides)
+                # Header authorization runs before parsing a body. An empty payload isolates this
+                # gate from the Windows reset race when a body is sent after rejection.
+                self._post("session", None, status=403, overrides=overrides)
         self.assertEqual(tuple(self.workspace.iterdir()), (), "rejected writes created session state")
 
     def test_two_chinese_rounds_read_only_source_and_bounded_approvals(self):

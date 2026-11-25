@@ -20,13 +20,17 @@ years 是用户明确的一个或两个年份，若明确使用今年/去年，�
 更新信息时保留仍适用的上一轮条件。仍缺信息时省略相应字段。严禁返回链接、路径、代码或工具调用。"""
 
 
+_UNSUPPORTED_SCOPE = re.compile(r"年度(?:均值|平均|统计|合成)|时间序列|逐月|整年(?:统计|平均)|全湖|湖界|湖岸线")
+
+
 def route(text):
     value = unicodedata.normalize("NFKC", text).casefold().strip()
     if not value or value.startswith(("解释", "介绍", "什么是", "为什么", "explain", "what is")):
         return False
     if re.search(r"上传|本地|工程中|这批|这两景|地块.{0,12}(?:统计|覆盖率)|\bparcel", value) and not re.search(r"下载|检索|公开|在线", value):
         return False
-    return bool(value in {"在线影像", "公开影像", "地点变化"} or
+    return bool((_UNSUPPORTED_SCOPE.search(value) and re.search(r"20\d{2}|影像|sentinel|ndvi|东湖", value))
+                or value in {"在线影像", "公开影像", "地点变化"} or
                 re.search(r"(?:搜索|搜|找|获取|下载|检索|search|download).{0,50}(?:影像|卫星|sentinel)|"
                           r"(?:公开|在线|stac).{0,10}(?:影像|sentinel)|"
                           r"(?:20\d{2}|两年|今年|去年|过去两年).{0,42}(?:变化|对比|比较)", value))
@@ -80,11 +84,11 @@ def defaults(text, parsed=None, prior=None):
         if "bbox" in parsed:
             values["bbox"] = ", ".join(map(str, imagery.bounds(parsed["bbox"])))
         model_years = parsed.get("years")
-        if (isinstance(model_years, list) and 1 <= len(model_years) <= 2
+        if (not years and isinstance(model_years, list) and 1 <= len(model_years) <= 2
                 and all(type(year) is int and 2017 <= year <= current for year in model_years)):
             years = sorted(set(model_years))
         n = parsed.get("month")
-        target_month = n if type(n) is int and 1 <= n <= 12 else int(month[1]) if month else None
+        target_month = int(month[1]) if month else n if type(n) is int and 1 <= n <= 12 else None
         if type(parsed.get("cloud")) in (int, float) and 0 <= parsed["cloud"] <= 100:
             values["cloud"] = parsed["cloud"]
     else:
@@ -129,7 +133,8 @@ def _form(values, message, *, choices=(), submit=None):
               "start_a": "A 期开始", "end_a": "A 期结束", "start_b": "B 期开始（可选）", "end_b": "B 期结束（可选）",
               "cloud": "场景云量上限（%）", "resolution": "目标像元（米）", "qgis_root": "本机 QGIS LTR 安装目录"}
     fields = [{"key": key, "label": label, "type": "number" if key in {"cloud", "resolution"} else "text",
-               "value": values.get(key)} for key, label in labels.items() if key in values or key != "qgis_root"]
+               "value": values.get(key), "origin": values.get("origins", {}).get(key)}
+              for key, label in labels.items() if key in values or key != "qgis_root"]
     if choices:
         fields = [{"key": "place_id", "label": "同名地点", "type": "select",
                    "choices": [{"value": str(i), "label": label,
@@ -151,12 +156,39 @@ def _choices(options, values, message="已经按目录云量推荐影像。核�
 
 def plan(state, text, fields, qgis, planner=None):
     if text:
+        if _UNSUPPORTED_SCOPE.search(text):
+            state.clear()
+            return {"state": "clarify", "task": TASK, "title": TITLE,
+                    "message": "在线流程只支持按矩形范围取一景或同季两景，无法用它计算年度统计、时间序列或精确湖界。"
+                               "如果要比较同季两景，请另行指定月份并明确接受矩形；精确边界请准备本地面图层。"}, None
         previous = state.get("values") if answers_pending(text, state) and not route(text) else None
         turns = (*state.get("turns", ()), text)[-3:] if previous else (text,)
         parsed = planner.propose_imagery(turns) if planner else None
         values = defaults(text, parsed, previous)
+        readable = unicodedata.normalize("NFKC", text)
+        has_month = bool(re.search(r"(?<!\d)(?:1[0-2]|0?[1-9])\s*月", readable))
+        origins = dict((previous or {}).get("origins", {}))
+        origins.setdefault("cloud", "产品默认")
+        origins.setdefault("resolution", "产品默认")
+        if re.search(r"云量.{0,10}\d+\s*%", readable):
+            origins["cloud"] = "来自指令"
+        elif parsed and "cloud" in parsed and not previous:
+            origins["cloud"] = "模型建议，待核对"
+        if values.get("place") == "武汉东湖" and values.get("bbox") and not (parsed and parsed.get("bbox")):
+            origins["bbox"] = "内置参考矩形，非实际湖界"
+        elif parsed and "bbox" in parsed:
+            origins["bbox"] = "模型提取，待核对"
+        if values.get("start_a"):
+            for key in ("start_a", "end_a", "start_b", "end_b"):
+                if key in values and (has_month or not previous):
+                    origins[key] = "来自指令中的年月" if has_month else "候选同月窗口，待确认"
+        values["origins"] = origins
         state.update(values=values, turns=turns, pending=True)
         state.pop("scenes", None)
+        if values.get("start_b") and not has_month and not previous:
+            return _form(values if qgis else {**values, "qgis_root": ""},
+                         "当前支持比较同季两景，不能由两景推断整年变化。请核对或修改月份、日期和矩形研究区。"
+                         "只有接受该口径后再检索；若需要年度统计、时间序列或湖界，请说明。"), None
         if not planner:
             return _form(values if qgis else {**values, "qgis_root": ""}, "核对地点和检索时段后，查询公开 STAC 目录。"), None
     else:
@@ -170,9 +202,15 @@ def plan(state, text, fields, qgis, planner=None):
                 return _form(values, "请选择一个地名候选。", choices=rows), None
             label, bbox = rows[int(selected)]
             values.update(place=label, bbox=", ".join(map(str, bbox)), geocoded=True)
+            values.setdefault("origins", {})["bbox"] = "地名定位参考矩形，非行政或自然边界"
         else:
             keys = {"place", "bbox", "cloud", "resolution", "start_a", "end_a", "start_b", "end_b", "qgis_root"}
-            values.update({key: val for key, val in fields.items() if key in keys})
+            origins = values.setdefault("origins", {})
+            for key, val in fields.items():
+                if key in keys:
+                    if val != values.get(key) and val not in (None, ""):
+                        origins[key] = "用户在表单填写"
+                    values[key] = val
     qgis = qgis or values.get("qgis_root")
     if not qgis:
         return _form({**values, "qgis_root": ""}, "请填写本机 QGIS LTR 安装目录。"), None
@@ -188,6 +226,7 @@ def plan(state, text, fields, qgis, planner=None):
                 return _form(values, "查到多个地点，请选择研究区。", choices=rows), None
             label, bbox = rows[0]
             values.update(place=label, bbox=", ".join(map(str, bbox)), geocoded=True)
+            values.setdefault("origins", {})["bbox"] = "地名定位参考矩形，非行政或自然边界"
         bbox = imagery.bounds(tuple(float(x) for x in re.split(r"[,，\s]+", values["bbox"].strip())))
         if values["resolution"] not in (10, 20):
             raise ValueError("目标像元为 10 米或 20 米。")
@@ -229,12 +268,25 @@ def _preview(state, selections, qgis):
                "成果": "反射率、SCL、真彩色、假彩色、NDVI、NDWI、MNDWI、NDBI、覆盖报告及 QGIS 工程"}
     for period, scene in zip(("a", "b"), selected):
         details[f"{period.upper()} 期"] = f"{scene.datetime[:10]} · {scene.id} · {scene.cloud:g}% 云量"
+    origins = values.get("origins", {})
+    details["范围与参数来源"] = "；".join((
+        f"矩形范围：{origins.get('bbox', '已填写的矩形')}",
+        f"云量上限 {values['cloud']:g}%：{origins.get('cloud', '已确认条件')}",
+        f"网格 {values['resolution']:g} 米：{origins.get('resolution', '已确认条件')}",
+    ))
+    for period in ("a", "b")[:len(selected)]:
+        start, end = f"start_{period}", f"end_{period}"
+        details[f"{period.upper()} 期检索窗口"] = f"{values[start]} 至 {values[end]}（{origins.get(start, '已确认条件')}）"
     if len(selected) == 2:
-        details["变化口径"] = "B 期减 A 期，在各指数共同有效像元计算。负反射率及近零分母从指数排除。"
+        details["变化口径"] = "两景观测（B 期减 A 期），不代表整年。在各指数共同有效像元计算；排除负反射率与近零分母。"
     if values.get("geocoded"):
         details["地点来源"] = "Photon / © OpenStreetMap contributors · 地点周边约 6 × 6 km"
     fields = _choices(available, selections)["fields"]
-    return {"state": "preview", "task": TASK, "title": TITLE, "plan": {"details": details}, "fields": fields,
+    scenes = [{"period": period, "bbox": list(scene.catalog_bbox)}
+              for period, scene in zip(("A", "B"), selected) if scene.catalog_bbox is not None]
+    return {"state": "preview", "task": TASK, "title": TITLE,
+            "plan": {"details": details, "aoi": {"crs": "EPSG:4326", "bbox": list(state["bbox"]),
+                                                "catalog_extents": scenes}}, "fields": fields,
             "message": "已选出符合时段和云量的影像。确认后按研究区读取云优化 GeoTIFF 并在本机处理。"}, {
                 "scenes": selected, "bbox": state["bbox"], "resolution": int(values["resolution"]),
                 "qgis": qgis or values["qgis_root"],

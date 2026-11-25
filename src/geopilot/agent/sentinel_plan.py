@@ -100,8 +100,108 @@ def route(prompt):
 
 def asks_for_scl(prompt):
     value = unicodedata.normalize("NFKC", prompt).strip().casefold()
-    positive = re.sub(rf"(?:不(?:用|使用|需要|按)|无需)\s*(?:{SCL})", "", value)
+    positive = re.sub(rf"(?:不(?:要|用|使用|需要|按)|无需)\s*(?:再|按|用|使用)?\s*(?:各期|逐期|同期|两期)?\s*(?:{SCL})",
+                      "", value)
     return re.search(SCL, positive) is not None
+
+
+
+_FIELD_STATS = re.compile(r"(?:按|以)\s*([a-z_][a-z0-9_]*|f\d{2})\s*(?:字段)?\s*(?:统计|汇总)")
+_PERIOD = re.compile(r"早期|晚期|较早(?:期)?|较晚(?:期)?|\bearlier\b|\blater\b")
+_DATE = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
+
+
+def claims_local_scl(prompt):
+    """Make the user's masking method a routing constraint, not a preference."""
+    value = unicodedata.normalize("NFKC", prompt).casefold()
+    return asks_for_scl(prompt) and bool(re.search(CHANGE, value) or _FIELD_STATS.search(value) or _PERIOD.search(value))
+
+
+def explicit_requirements(turns, assets):
+    """Resolve explicit requests only from the reviewed local catalog."""
+    bindings, field, limits = {}, None, {}
+    for prompt in turns:
+        value = unicodedata.normalize("NFKC", prompt).casefold()
+        if match := _FIELD_STATS.search(value):
+            field = match[1]
+        for key, pattern in (
+            ("threshold", r"(?:ndvi\s*)?变化阈值\s*(?:[=:]|为|设为)?\s*(\d+(?:\.\d+)?|\.\d+)(\s*%)?"),
+            ("cutoff", r"(?:低)?覆盖率?\s*(?:阈值\s*(?:[=:]|为|设为)?|低于)\s*(\d+(?:\.\d+)?|\.\d+)(\s*%)?"),
+        ):
+            if match := re.search(pattern, value):
+                limits[key] = float(match[1]) / (100 if match[2] else 1)
+        if match := PARAMETER_EDIT.fullmatch(value):
+            key = "cutoff" if "覆盖" in match["parameter"] else "threshold"
+            limits[key] = float(match["number"]) / (100 if match["percent"] else 1)
+        periods = list(_PERIOD.finditer(value))
+        for i, period in enumerate(periods):
+            clause = value[period.end():periods[i + 1].start() if i + 1 < len(periods) else len(value)]
+            role = 0 if "早" in period[0] or period[0] == "earlier" else 1
+            named_assets = set(re.findall(r"(?<![a-z0-9_])(?:s2_\d+|scl_[a-z0-9_]+|scene_[a-z0-9_]+)(?![a-z0-9_])", clause))
+            known = {unicodedata.normalize("NFKC", t).casefold() for item in assets.values()
+                     for t in (item.id, item.path.stem, item.label)}
+            if missing := named_assets - known:
+                _object(f"未找到指定的已核验影像：{'、'.join(sorted(missing))}。请确认本机图层编号。")
+            for kind in ("spectral_stack", "scl"):
+                explicit = []
+                for a in assets.values():
+                    if a.kind != kind:
+                        continue
+                    tokens = (a.id, a.label, a.path.stem)
+                    if any(re.search(rf"(?<![a-z0-9_]){re.escape(unicodedata.normalize('NFKC', t).casefold())}(?![a-z0-9_])", clause)
+                           for t in tokens if t):
+                        explicit.append(a)
+                if len(explicit) > 1:
+                    _object("同一期指定了不止一个同类影像，请用图层编号明确配对。")
+
+                if explicit:
+                    bindings[role, kind] = explicit[0].id
+            if match := _DATE.search(clause):
+                bindings[role, "date"] = match[0]
+    for role in (0, 1):
+        spectral = assets.get(bindings.get((role, "spectral_stack")))
+        mask = assets.get(bindings.get((role, "scl")))
+        date = bindings.get((role, "date"))
+        if spectral and mask and (spectral.pair != mask.pair or spectral.crs != mask.crs):
+            _object(_pair_conflict(spectral, mask))
+        for a in (spectral, mask):
+            if a and date and a.date[:10] != date:
+                _object(f"指定日期 {date} 与「{a.label}」（{a.date} · {a.pair}）不符。请选择同期光谱与 SCL。")
+    return bindings, field, limits
+
+
+def _pair_conflict(spectral, mask):
+    return (f"SCL 错配：「{spectral.label}」（{spectral.date} · {spectral.pair}）与"
+            f"「{mask.label}」（{mask.date} · {mask.pair}）不是同一已核验采集配对。"
+            "请更正为同日期、同产品的 SCL；不会自动改用 NoData 或内部掩膜。")
+
+
+def check_requirements(plan, assets, requirements):
+    bindings, field, limits = requirements
+    checks = {}
+    for i, prefix in enumerate(("早期", "晚期")):
+        refs = plan.graph["steps"][i]["inputs"]
+        spectral, scl = assets[refs["reflectance"]], assets[refs["scl"]]
+        for kind, item in (("spectral_stack", spectral), ("scl", scl)):
+            expected = bindings.get((i, kind))
+            if expected and expected != item.id:
+                _object(f"{prefix}要求「{assets[expected].label}」，方案却用了「{item.label}」。请重新指定。")
+        if (date := bindings.get((i, "date"))) and spectral.date[:10] != date:
+            _object(f"{prefix}要求日期 {date}，方案却用了 {spectral.date}。请重新指定。")
+        if any(role == i for role, _ in bindings):
+            checks["核对 · " + prefix + "配对"] = f"{spectral.label} → {scl.label}（{spectral.date}）"
+    if field:
+        parcel = plan.graph["steps"][-1]
+        if field not in {plan.id_field.casefold(), parcel["params"]["id_field"].casefold()}:
+            _object(f"要求按 {field.upper()} 统计，方案却选择了 {plan.id_field}。请核对地块标识字段。")
+        checks["核对 · 地块标识"] = f"要求 {field.upper()} → 方案 {plan.id_field}"
+    for key, label in (("threshold", "变化阈值"), ("cutoff", "低覆盖阈值")):
+        if key in limits:
+            expected, actual = limits[key], getattr(plan, key)
+            if abs(expected - actual) > 1e-9:
+                _object(f"要求{label} {expected:g}，方案值为 {actual:g}。请重新生成方案。")
+            checks["核对 · " + label] = f"要求 {expected:g} → 方案 {actual:g}"
+    return checks
 
 
 def followup(prompt):
@@ -292,7 +392,7 @@ def compile_plan(raw, assets):
         spectral = _asset(assets, node["inputs"]["reflectance"], "spectral_stack")
         scl = _asset(assets, node["inputs"]["scl"], "scl")
         if spectral.pair != scl.pair or spectral.crs != scl.crs:
-            _object("SCL 必须匹配同期光谱影像的日期与产品。")
+            _object(_pair_conflict(spectral, scl))
         valid_bands = dict(spectral.bands)
         red, nir = (node["params"][key] for key in ("red_band", "nir_band"))
         if type(red) is not int or type(nir) is not int or red not in valid_bands["B04"] or nir not in valid_bands["B08"]:
