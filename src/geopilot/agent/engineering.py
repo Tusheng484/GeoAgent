@@ -64,15 +64,16 @@ EXPLANATION = re.compile(
     r"(?:怎样|怎么|如何)(?:在\s*qgis\s*中|用\s*qgis)|(?:what (?:is|are)|why|explain)\b)"
 )
 NDVI = re.compile(r"(?<![a-z])ndvi(?![a-z])|归一化植被指数")
+URBAN_GROWTH = r"城市扩张|建成区扩张|建设用地扩张|urban (?:expansion|growth)"
 UNSUPPORTED_NDVI = re.compile(
-    r"土地利用|地类|城市扩张|建成区扩张|自动(?:去云|识别云)|时间序列|重采样|云检测|拼接|镶嵌"
-    r"|urban (?:expansion|growth)|land[- ](?:use|cover) classif|time series"
+    URBAN_GROWTH + r"|土地利用|地类|自动(?:去云|识别云)|时间序列|重采样|云检测|拼接|镶嵌"
+    r"|land[- ](?:use|cover) classif|time series"
 )
 SOURCE_EDIT = re.compile(
-    r"(?:直接|原地|就地)?(?:更新|修改|覆盖(?!率|阈值|比例|面积|范围|统计)|写回|回写|删除|编辑)[^，,。；;\n]{0,24}"
+    r"(?:直接|原地|就地)?(?:更新|修改|覆盖(?!率|阈值|比例|面积|范围|统计)|删除|编辑)[^，,。；;\n]{0,24}"
     r"(?:原(?:始|有)?(?:图层|数据|文件)|源(?:图层|数据|文件)|(?:当前)?工程中(?:的)?[^，,。；;\n]{0,10}"
     r"(?:图层|数据|属性|(?:地块|宗地)(?:边界|记录|[。.!！]?$)))"
-    r"|(?:写回|回写).{0,16}(?:工程|地块|宗地|图层)|\b(?:overwrite|edit in place|write back to)\b"
+    r"|写回|回写|\b(?:overwrite|edit in place|write back to)\b"
 )
 
 
@@ -84,11 +85,17 @@ def wants_explanation(prompt):
 
 def unsupported_execution(prompt):
     value = re.sub(QUOTED_LAYER, "", unicodedata.normalize("NFKC", prompt).casefold())
+    messages = []
     if UNSUPPORTED_NDVI.search(value) and (NDVI.search(value) or re.search(r"sentinel[\s-]*2|哨兵\s*2|影像", value)):
-        return "当前工具支持 NDVI 计算和双期变化统计。城市扩张提取、土地利用分类等分析需要相应的分类流程。"
+        if re.search(URBAN_GROWTH, value):
+            messages.append("NDVI 衡量植被状态，下降也可能来自季节差异、收割或裸地。提取城市扩张需要两期可比的"
+                            "多波段影像，分别识别建成区并用样本核验，再叠加两期分类结果统计新增建成区。"
+                            "当前工作台可比较两期 NDVI 并统计地块覆盖率。")
+        else:
+            messages.append("当前工作台支持单景 NDVI、双期变化和地块覆盖统计。请明确需要的指数、变化成果或分类方法。")
     if SOURCE_EDIT.search(value):
-        return "当前工具将分析成果保存为独立文件。请说明希望生成的成果，工程源图层保持只读。"
-    return None
+        messages.append("工程源图层只读。可将统计或叠加结果另存为独立文件，在 QGIS 中核验后用地块 ID 等唯一标识关联到图层副本。")
+    return "\n\n".join(messages) or None
 
 
 def route(prompt):

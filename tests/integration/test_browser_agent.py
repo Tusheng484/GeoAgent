@@ -107,7 +107,7 @@ class BrowserAgentAcceptance(TestCase):
             metadata = json.loads(messages[1]["content"])
             seen.append(metadata)
             if "outcome" in metadata:
-                return json.dumps({"answer": "可在成果面板查看道路缓冲。"})
+                return "invalid model result"
             road = next(layer["id"] for layer in metadata["layers"] if layer["geometry"] == "line")
             return json.dumps({"steps": [{"id": "zone", "operation": "buffer", "inputs": {"input": road},
                                           "params": {"distance_m": 300}}], "outputs": ["zone"]})
@@ -136,7 +136,14 @@ class BrowserAgentAcceptance(TestCase):
         job = self._post("execute", {"session_id": sid, "proposal_id": preview["proposal_id"], "confirmation": True})
         result = self._wait_for_job(sid, job["job_id"])
         self.assertEqual(result["task"], "vector_plan")
-        self.assertEqual(self.service.job(sid, job["job_id"])["assistant_note"], "可在成果面板查看道路缓冲。")
+        completed = self.service.job(sid, job["job_id"])
+        self.assertIn("已保存面图层", completed["message"])
+        self.assertFalse(any("outcome" in request for request in seen))
+        with self.assertLogs("geopilot.web", level="WARNING") as logs:
+            fallback = self._post("message", {"session_id": sid, "text": "解释上次结果"})
+        self.assertIn("category=invalid_json", logs.output[0])
+        self.assertEqual(fallback["result"], result)
+        self.assertEqual(fallback["message"], completed["message"])
         self.assertNotIn("private-row-value", json.dumps(seen))
         self.assertNotIn(str(self.workspace), json.dumps(seen, ensure_ascii=False))
         self.assertTrue(any(Path(row["path"]).suffix == ".gpkg" and Path(row["path"]).is_file() for row in result["artifacts"]))
@@ -303,7 +310,7 @@ class BrowserAgentAcceptance(TestCase):
         self.assertEqual(self._post("message", {"session_id": sid, "text": "取消"})["action"], "cancel")
 
         request_count = len(requests)
-        revise = self._post("message", {"session_id": sid, "text": "将覆盖阈值从 70% 改为 50%"})
+        revise = self._post("message", {"session_id": sid, "text": "将覆盖阈值从 70% 改为 50%，其他条件保持不变。"})
         self.assertEqual(revise["state"], "preview", revise)
         self.assertIn("沿用", revise["plan"]["details"]["执行边界"])
         self.assertEqual(len(requests), request_count + 1)

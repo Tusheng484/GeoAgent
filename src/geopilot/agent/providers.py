@@ -77,11 +77,16 @@ _MODEL_CHECK_TEXT = (
     "within 500 metres of major roads, and exclude existing developed land."
 )
 _MODEL_CHECK_PLAN = {"action": "init", "slope": 15.0, "road": 500.0, "exclude_built": True}
-_OUTCOME_SYSTEM = """Write a brief GeoPilot reply in the user's language from the supplied local outcome. Return exactly {"answer":"..."}. A preview awaits confirmation; a clarification requests input; a cancellation abandons the pending plan; a succeeded or failed state records an actual job outcome. Explain the relevant next step or interpret the verified metrics. Do not repeat generic status, infer unstated results, claim actions ran in a preview, or change any inputs or task state. Never return links, paths or code."""
+_OUTCOME_SYSTEM = """Write a brief GeoPilot reply in the user's language from the supplied local outcome. Return exactly {"answer":"..."}. A preview awaits confirmation; a clarification requests input; a cancellation abandons the pending plan; a result is from a completed job. Explain the relevant next step or interpret the verified metrics. An empty metric set means no metrics are available. NDVI describes vegetation, and coverage describes the share of jointly valid observations. Do not repeat generic status, infer unstated results, claim actions ran in a preview, or change any inputs or task state. Never return links, paths or code."""
 
 
 class ProviderError(ValueError):
     """Safe to display; never includes raw provider errors or output."""
+
+    def __init__(self, message, *, category="provider", http_status=None):
+        super().__init__(message)
+        self.category = category
+        self.http_status = http_status
 
 
 class ProviderConfigError(ValueError):
@@ -114,7 +119,7 @@ def _object(raw: str | bytes, limit: int) -> dict:
             raise ValueError("Not a JSON object")
         return value
     except (ValueError, TypeError, RecursionError):
-        raise ProviderError("模型没有返回有效的 JSON 对象") from None
+        raise ProviderError("模型没有返回有效的 JSON 对象", category="invalid_json") from None
 
 
 def _number(value: object, upper: float) -> float:
@@ -224,9 +229,10 @@ class ModelPlanner:
             request["user_turns"] = (text.strip(),)
         result = self._tool_graph(_OUTCOME_SYSTEM, request)
         if (set(result) != {"answer"} or type(result["answer"]) is not str
-                or not result["answer"].strip() or len(result["answer"]) > 500
-                or not self._safe_prose(result["answer"])):
-            raise ProviderError("模型未返回可显示的本轮说明")
+                or not result["answer"].strip() or len(result["answer"]) > 500):
+            raise ProviderError("模型未返回可显示的本轮说明", category="outcome_schema")
+        if not self._safe_prose(result["answer"]):
+            raise ProviderError("模型说明含不可显示的内容", category="outcome_content")
         return result["answer"].strip()
 
     def propose_sentinel(self, turns, assets, previous_graph=None, qa=None):
@@ -299,31 +305,33 @@ class OpenAIModelBackend:
                     not message.get("function_call") and not message.get("refusal") and
                     type(message.get("content")) is str):
                 return message["content"]
-        raise ProviderError("模型接口没有返回完整的 JSON 答复")
+        raise ProviderError("模型接口没有返回完整的 JSON 答复", category="response_envelope")
 
 
 def _api_failure(error: ModelIntentError) -> ProviderError:
     """Map only known transport outcomes, never an upstream message/body."""
     message = str(error)
     if message == "模型地址 DNS 解析失败":
-        return ProviderError("模型服务域名无法解析（DNS），请检查 API 地址和当前网络能否解析该域名。")
+        return ProviderError("模型服务域名无法解析（DNS），请检查 API 地址和当前网络能否解析该域名。", category="dns")
     if message == "模型接口请求超时":
-        return ProviderError("模型服务请求超时，请稍后重试。")
+        return ProviderError("模型服务请求超时，请稍后重试。", category="timeout")
     if message == "模型接口请求失败或超时":
-        return ProviderError("无法连接模型服务或请求超时，请检查地址和网络。")
+        return ProviderError("无法连接模型服务或请求超时，请检查地址和网络。", category="transport")
     status = re.fullmatch(r"模型接口返回 HTTP ([1-5][0-9]{2})", message)
     if status:
         code = int(status[1])
         if code in (401, 403):
-            return ProviderError("模型服务认证失败，请检查 API Key 和访问权限。")
-        if code in (400, 404, 422):
-            return ProviderError("模型服务未接受请求，请检查接口地址、模型名称及 JSON 输出支持。")
-        if code == 429:
-            return ProviderError("模型服务达到请求或用量限制，请稍后再试。")
-        if code >= 500:
-            return ProviderError("模型服务暂时不可用，请稍后再试。")
-        return ProviderError("模型服务拒绝请求，请检查 API 地址。")
-    return ProviderError("模型服务返回了不兼容的响应。")
+            detail = "模型服务认证失败，请检查 API Key 和访问权限。"
+        elif code in (400, 404, 422):
+            detail = "模型服务未接受请求，请检查接口地址、模型名称及 JSON 输出支持。"
+        elif code == 429:
+            detail = "模型服务达到请求或用量限制，请稍后再试。"
+        elif code >= 500:
+            detail = "模型服务暂时不可用，请稍后再试。"
+        else:
+            detail = "模型服务拒绝请求，请检查 API 地址。"
+        return ProviderError(detail, category="http", http_status=code)
+    return ProviderError("模型服务返回了不兼容的响应。", category="response_envelope")
 
 
 def configure_api_model(

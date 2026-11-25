@@ -72,6 +72,59 @@ class EngineeringConversationTest(TestCase):
         response = self.send("用 NDVI 自动提取城市扩张")
         self.assertEqual(response["state"], "clarify")
         self.assertNotIn("proposal_id", response)
+        quoted_destination = self.send("比较两期 NDVI 并回写到「地块」")
+        self.assertIn("源图层只读", quoted_destination["message"])
+        self.assertNotIn("fields", quoted_destination)
+
+    def test_area_question_has_verified_facts_without_model(self):
+        reply = self.send("UTM 和高斯-克吕格是等积投影吗？QGIS 的 $area 和 area($geometry) 有什么区别？")
+        self.assertEqual(reply["state"], "guide")
+        answer = reply["message"]
+        for expected in ("UTM 和高斯-克吕格", "等角", "Albers", "项目椭球", "面积单位", "未设椭球", "几何自身 CRS"):
+            self.assertIn(expected, answer)
+        self.assertNotIn("proposal_id", reply)
+        self.assertIn("conformal Transverse Mercator", self.send("What is Gauss–Krüger?")["message"])
+        combined = self.send("计算活动图层的面积，并解释 QGIS $area 和 area($geometry) 的区别？")
+        self.assertEqual(combined["action"], "project")
+
+    def test_last_result_survives_provider_failure_and_can_be_explained_again(self):
+        from geopilot.agent.providers import ModelPlanner, OpenAIModelBackend, configure_api_model
+        from geopilot.agent.model_intent import ModelIntentError
+
+        session = self.agent.session(self.sid)
+        config = configure_api_model("https://example.test", "mock", "secret-value")
+        requests = []
+
+        def transport(_, payload):
+            requests.append(json.loads(payload))
+            if len(requests) == 1:
+                raise ModelIntentError("模型接口返回 HTTP 429")
+            return json.dumps({"choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant", "content": '{"answer":"比例以共同有效像元为准。"}',
+            }}]}).encode()
+
+        session.model_enabled = True
+        session.planner = ModelPlanner(OpenAIModelBackend(config, transport), forbidden_text=("secret-value",))
+        result = {"task": "ndvi_change", "quality": {"common_valid_pixels": 12, "pixel_count": 16},
+                  "artifacts": [{"path": str(self.root / "private.tif")}]}
+        with patch.object(self.agent, "_execute_engineering", return_value=(result, "共同有效观测 12/16 像元。")):
+            self.agent._run(session, "job", None, {"task": "ndvi_change", "workflow": object()})
+        completed = self.agent.job(self.sid, "job")
+        self.assertEqual(completed["state"], "succeeded")
+        self.assertFalse(requests)
+        with self.assertLogs("geopilot.web", level="WARNING") as logs:
+            fallback = self.send("解释上次结果")
+        self.assertIn("http_status=429", logs.output[0])
+        self.assertNotIn("secret-value", logs.output[0])
+        self.assertEqual(fallback["result"], result)
+        self.assertIn("12/16", fallback["message"])
+        self.assertNotIn("assistant_note", fallback)
+        self.assertEqual(fallback["starters"][0]["prompt"], "解释上次结果")
+        retry = self.send("解释上次结果")
+        self.assertEqual(retry["assistant_note"], "比例以共同有效像元为准。")
+        sent = requests[-1]["messages"][1]["content"]
+        self.assertNotIn("private.tif", sent)
+        self.assertEqual(json.loads(sent)["outcome"]["result"]["quality"]["common_valid_pixels"], 12)
 
     def test_model_participates_in_form_and_cancel_replies_without_seeing_form_values(self):
         from geopilot.agent.providers import ModelPlanner

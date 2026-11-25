@@ -1,4 +1,4 @@
-# GeoPilot 1.4
+# GeoPilot 1.5
 
 解压 Windows 便携包后运行 `launch_agent.cmd`。首页可连接本机 QGIS 并配置分析模型。参阅 [快速开始](START_HERE.md)。
 
@@ -13,9 +13,15 @@ GeoPilot 是 GIS 分析助手。它能解释当前工程的图层、分析方法
 | Sentinel-2 地块分析 | 加载工程并选择分析模型 | SCL 掩膜后的双期 NDVI 差值、地块覆盖与均值、确认记录 |
 | 公开影像与地点变化 | 对话描述地点与年份，或使用 `imagery` CLI | STAC 候选、研究区 COG 子集、SCL 掩膜、真／假彩色、四种指数、双期差值和 QGIS 工程 |
 
+## 1.5.0 更新
+
+- Sentinel 地块阈值修订支持「其他条件保持不变」等同义表述，继承已校验方案。
+- 作业完成后直接显示本机结果与统计。输入「解释上次结果」可请模型补充解读，失败后可重试并继续查看成果。
+- 投影与 QGIS 面积表达式问答采用本机参考答案。超出 NDVI 能力或要求回写时，说明分类方法和源图层的只读限制。
+
 ## 安装与体验
 
-- 1.4.0 提供浏览器便携 ZIP、Python wheel、QGIS 插件 ZIP 和 SHA-256 清单。从源码按下方命令生成到 `dist/1.4.0/`。
+- 1.5.0 提供浏览器便携 ZIP、Python wheel、QGIS 插件 ZIP 和 SHA-256 清单。从源码按下方命令生成到 `dist/1.5.0/`。
 - [浏览器验收清单](docs/browser-agent-acceptance.md)
 - [真实数据与真实 API 测试指南](docs/real-data-api-testing.md)
 - [浏览器模型与 QGIS 工具架构](docs/model-tool-composition.md)
@@ -38,7 +44,7 @@ python -B -m unittest discover -s tests -v
 
 ```powershell
 New-Item -ItemType Directory -Force .\dist | Out-Null
-python -B scripts/build_release.py --output .\dist\1.4.0
+python -B scripts/build_release.py --output .\dist\1.5.0
 ```
 
 ## 工程结构

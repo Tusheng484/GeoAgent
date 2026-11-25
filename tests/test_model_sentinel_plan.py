@@ -92,6 +92,20 @@ class SentinelPlanningTests(TestCase):
         self.assertIn("没有找到两个日期", sentinel_plan.missing(partial))
         self.assertIsNone(sentinel_plan.missing(self.assets))
 
+    def test_revision_preserves_graph_with_explicit_inheritance(self):
+        original = graph(self.rows, cutoff=0.70)
+        expected = graph(self.rows, cutoff=0.50)
+        for text in (
+            "将覆盖阈值从 70% 改为 50%，其他条件保持不变。",
+            "请把低覆盖率阈值调整到５０％；其余参数不变。",
+            "将覆盖阈值设为 0.5。其他设置沿用上次。",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(sentinel_plan.revise_parameter(original, text), expected)
+                self.assertTrue(sentinel_plan.followup(text))
+        self.assertEqual(original, graph(self.rows, cutoff=0.70))
+        self.assertIsNone(sentinel_plan.revise_parameter(original, "将覆盖阈值设为 0.5，另外把研究区换掉。"))
+
     def test_unsupported_ndvi_request_cannot_revise_an_earlier_plan(self):
         directory = Path(self.enterContext(TemporaryDirectory()))
         service = LocalAgent(directory)
@@ -115,7 +129,9 @@ class SentinelPlanningTests(TestCase):
                                   "text": "用 NDVI 自动提取城市扩张并直接更新工程中的地块数据"})
         self.assertNotIn("proposal_id", result)
         self.assertIn("城市扩张", result["message"])
-        self.assertIn("QGIS 中的分类步骤", result["message"])
+        self.assertIn("源图层只读", result["message"])
+        self.assertIn("分类", result["message"])
+        self.assertIn("另存", result["message"])
         self.assertEqual(requests[0]["active_task"], sentinel_plan.TASK)
         self.assertIsNone(session.proposal)
         catalog.assert_not_called()
@@ -125,3 +141,9 @@ class SentinelPlanningTests(TestCase):
         self.assertEqual(rejected["state"], "clarify")
         self.assertIsNone(session.proposal)
         catalog.assert_not_called()
+        planner._backend = lambda _: "malformed reply"
+        fallback = service.message({"session_id": "sample",
+                                    "text": "用 NDVI 自动提取城市扩张并回写到地块属性"})
+        self.assertIn("源图层只读", fallback["message"])
+        self.assertIn("多波段", fallback["message"])
+        self.assertNotIn("proposal_id", fallback)

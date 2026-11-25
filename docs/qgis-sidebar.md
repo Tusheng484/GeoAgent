@@ -4,8 +4,8 @@
 
 ## 安装与准备
 
-1. 建议先在 QGIS 的独立测试配置文件中选择「插件 → 管理并安装插件 → 从 ZIP 安装」，选择 `dist/1.4.0/GeoPilot-QGIS-1.4.0.zip`，启用 GeoPilot。
-2. 打开 GeoPilot 侧栏的工作流页。**Python** 选择可信的本地 Python 3.11+ 可执行文件。**GeoPilot src** 选择本项目的 `src`，如果对应 Python 环境已安装本项目可留空。**QGIS root** 选择 QGIS 安装根目录，例如 `D:\software\QGIS`。ZIP 只包含插件代码。使用 wheel 时，在所选 Python 环境运行 `python -m pip install --no-index --no-deps .\dist\1.4.0\geopilot-1.4.0-py3-none-any.whl`。
+1. 建议先在 QGIS 的独立测试配置文件中选择「插件 → 管理并安装插件 → 从 ZIP 安装」，选择 `dist/1.5.0/GeoPilot-QGIS-1.5.0.zip`，启用 GeoPilot。
+2. 打开 GeoPilot 侧栏的工作流页。**Python** 选择可信的本地 Python 3.11+ 可执行文件。**GeoPilot src** 选择本项目的 `src`，如果对应 Python 环境已安装本项目可留空。**QGIS root** 选择 QGIS 安装根目录，例如 `D:\software\QGIS`。ZIP 只包含插件代码。使用 wheel 时，在所选 Python 环境运行 `python -m pip install --no-index --no-deps .\dist\1.5.0\geopilot-1.5.0-py3-none-any.whl`。
 3. 准备可信的 `context.json` 和 `intent.json`。想先试玩合成例，可使用[样例生成说明](../examples/suitability/README.md)生成。另外建一个空的输出目录作为 **Workspace**，不要选数据目录。合成样例可填 0.01 m² 及原因「合成米制基准」；真实数据应按其精度另行设定。
 4. **Mark the validated result active** 只决定是否把成功版本设为当前工作区的活动版本，不会切换或保存 QGIS 工程。
 

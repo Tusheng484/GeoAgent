@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "geopilot"
-version = "1.4.0"
+version = "1.5.0"
 description = "A workflow runtime for a QGIS spatial analysis agent"
 readme = "README.md"
 requires-python = ">=3.11"

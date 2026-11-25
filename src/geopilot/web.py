@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -20,12 +21,14 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from geopilot import __version__
-from geopilot.agent import engineering, imagery_plan, sentinel_plan, vector_plan
+from geopilot.agent import engineering, gis_knowledge, imagery_plan, sentinel_plan, vector_plan
+from geopilot.agent.providers import ProviderError
 from geopilot.execution.scheduler import dated_run_name
 from geopilot.tools.processing import ProcessingBackend
 from geopilot.tools.registry import VECTOR
 
 ASSETS = Path(__file__).with_name("web_assets")
+LOGGER = logging.getLogger(__name__)
 ROLES = {"study_area": "研究区", "roads": "道路", "dem": "高程 DEM",
          "built_up": "已建区", "rivers": "河流"}
 GEOMETRY = {"study_area": {"polygon"}, "roads": {"line"}, "dem": {"raster"},
@@ -592,6 +595,11 @@ class LocalAgent:
                 s.vector_turns, s.vector_graph = (), None
                 s.imagery_state.clear()
                 return self._describe_reply(s, prompt, self._engineering_message(s, prompt, opts))
+            if kind == "result":
+                reply = self._engineering_message(s, prompt, opts)
+                return self._describe_reply(s, prompt, reply) if explanation and "result" in reply else reply
+            if answer := gis_knowledge.answer(prompt):
+                return {"state": "guide", "message": answer}
             if not explanation and (issue := self._intent_issue(s, prompt, kind)):
                 if not s.model_enabled:
                     s.task_dialogue.reset()
@@ -717,12 +725,15 @@ class LocalAgent:
             active_task = sentinel_plan.TASK
         elif s.vector_graph:
             active_task = vector_plan.TASK
-        result, _ = self._session_planner(s).propose_vector(
-            (prompt.strip(),), s.inventory, sources, active_task=active_task, review_reason=reason,
-        )
-        if set(result) == {"answer"}:
+        try:
+            result, _ = self._session_planner(s).propose_vector(
+                (prompt.strip(),), s.inventory, sources, active_task=active_task, review_reason=reason,
+            )
+        except ValueError:
+            return {"state": "clarify", "message": message}
+        if reason != "analysis_scope" and set(result) == {"answer"}:
             return {"state": "guide", "message": result["answer"]}
-        if (set(result) == {"clarify", "question"} and isinstance(result["clarify"], str)
+        if (reason != "analysis_scope" and set(result) == {"clarify", "question"} and isinstance(result["clarify"], str)
                 and result["clarify"] in vector_plan.QUESTIONS):
             return {"state": "clarify", "message": result["question"]}
         if set(result) == {"request"} and isinstance(result["request"], str):
@@ -750,16 +761,28 @@ class LocalAgent:
             outcome["needs_count"] = len(reply["needs"])
         if "result" in reply:
             outcome["result"] = self._result_context(reply["result"])
+        started = monotonic()
         try:
             reply["assistant_note"] = self._session_planner(s).describe_outcome(prompt, outcome)
-        except ValueError:
-            reply["assistant_note"] = "模型暂时未能补充说明。"
+        except ValueError as exc:
+            category, status = (exc.category, exc.http_status) if isinstance(exc, ProviderError) else ("configuration", None)
+            LOGGER.warning("Model outcome note unavailable: state=%s task=%s category=%s http_status=%s elapsed_ms=%d",
+                           outcome["state"], outcome.get("task") or outcome.get("result", {}).get("task"),
+                           category, status, (monotonic() - started) * 1000)
+            if reply.get("action") == "result":
+                reply["starters"] = [{"label": "重试模型解读", "prompt": "解释上次结果"}]
         return reply
 
     @staticmethod
     def _result_context(result):
         recent = {"task": result.get("task", "suitability"), "metrics": result.get("metrics", {}),
                   **{key: result[key] for key in ("area_m2", "delta_m2") if key in result}}
+        if result.get("task") == "ndvi_change":
+            quality = result.get("quality", {})
+            recent["quality"] = {key: quality[key] for key in (
+                "status", "threshold", "pixel_count", "common_valid_pixels", "common_valid_fraction",
+                "unknown_pixels", "class_counts",
+            ) if key in quality}
         if result.get("task") == sentinel_plan.TASK:
             summary = result["parcel_analysis"]
             recent.update({key: summary[key] for key in ("threshold", "cutoff")})
@@ -1169,15 +1192,14 @@ class LocalAgent:
                 if result["delta_m2"] is not None:
                     message += f" 比上一版 {result['delta_m2']:+,.2f} m²。"
         except Exception as exc:
-            reply = self._describe_reply(session, "", {"state": "failed", "message": str(exc)[:2200] or "分析失败。"},
-                                         task=proposal.get("task", "suitability"))
+            reply = {"state": "failed", "message": str(exc)[:2200] or "分析失败。"}
             with session.lock:
                 session.jobs[jid] = reply
                 if proposal.get("reuse_rejected"):
                     session.sentinel_baseline = None
                 session.busy = False
             return
-        reply = self._describe_reply(session, "", {"state": "succeeded", "message": message, "result": result})
+        reply = {"state": "succeeded", "message": message, "result": result}
         with session.lock:
             if not general:
                 session.baseline = result
@@ -1286,7 +1308,8 @@ class LocalAgent:
                   "artifacts": artifacts, "parcel_analysis": {**summary, "aoi": aoi, "parcels": items,
                   "outside_aoi": report["outside_aoi"], "threshold": plan.threshold, "cutoff": plan.cutoff,
                   "cutoff_reused": bool(baseline)}}
-        prefix = "已复用已核验差值并更新低覆盖标记。" if baseline else "双期 NDVI 和地块覆盖统计已完成。"
+        prefix = (f"已复用已核验差值，按 {plan.cutoff:.1%} 的覆盖阈值更新低覆盖标记。"
+                  if baseline else "双期 NDVI 和地块覆盖统计已完成。")
         if aoi["status"] == "no_valid_overlap":
             return result, prefix + "研究区内没有两期共同有效观测，不能判断变化。"
         message = (prefix + f"研究区共同覆盖 {aoi['coverage']:.1%}。"
@@ -1358,7 +1381,7 @@ class LocalAgent:
     def _vector_result(run, directory, preview, working_crs):
         from geopilot.execution.cache import sha256_file
 
-        artifacts, metrics, published = [], {}, {}
+        artifacts, metrics, published, area_summaries = [], {}, {}, []
         for i, row in enumerate(preview["outputs"], 1):
             artifact = run.outputs[row["id"]]
             entry = {"label": row["label"], "path": str(artifact.path), "kind": artifact.kind,
@@ -1384,6 +1407,8 @@ class LocalAgent:
                 report = json.loads(artifact.path.read_text(encoding="utf-8"))
                 metrics.update({f"{row['id']} · 面积（m²）": report["area_m2"],
                                 f"{row['id']} · 要素数": report["feature_count"]})
+                area_summaries.append(f"「{row['label']}」统计 {report['feature_count']:,} 个要素，"
+                                      f"投影平面面积合计 {report['area_m2']:,.2f} m²。")
         confirmed = run.manifest.with_name("confirmed-plan.json")
         _write(confirmed, {"schema_version": 1, "run_id": run.run_id, **preview})
         artifacts.append({"label": "已确认方案与输入证据", "path": str(confirmed)})
@@ -1391,7 +1416,12 @@ class LocalAgent:
         reused = sum(node.status == "reused" for node in run.nodes)
         result = {"task": vector_plan.TASK, "title": vector_plan.TITLE, "artifacts": artifacts,
                   "metrics": metrics, "reused": reused}
-        return result, f"矢量工具链已完成，共 {len(run.outputs)} 项分析成果，复用 {reused} 个已校验节点。", published
+        message = f"矢量工具链已完成，共 {len(run.outputs)} 项分析成果，复用 {reused} 个已校验节点。"
+        if area_summaries:
+            message += "".join(area_summaries)
+        elif any(source.geometry == "polygon" for source in published.values()):
+            message += "已保存面图层。需要面积和要素数时，可对上次成果运行面积统计。"
+        return result, message, published
 
     def _execute_revision(self, s, rev, proposal):
         from geopilot.agent.project_source import prepare_source
