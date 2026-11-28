@@ -109,6 +109,29 @@ class SentinelPlanningTests(TestCase):
             self.assertIn(token, reply["message"])
         self.assertNotIn("fields", reply)
         self.assertIsNone(session.proposal)
+        for pairing in ("使用 scene_a 配 scl_b、scene_b 配 scl_a", "用 scl_b 掩膜 scene_a"):
+            with self.subTest(pairing=pairing):
+                reply = service.message({"session_id": "sample", "text":
+                    pairing + "。日期分别是 2024-06-01 和 2024-07-01，"
+                    "按 PIN 统计 study_area 内的共同有效 NDVI 差值。"})
+                self.assertIn("SCL 错配", reply["message"])
+                self.assertNotIn("proposal_id", reply)
+
+    def test_explicit_reverse_subtraction_requires_confirmation_of_supported_direction(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        service = LocalAgent(directory)
+        self.addCleanup(service.close)
+        planner = ModelPlanner(lambda _: json.dumps(graph(self.rows)))
+        service.sessions["sample"] = Session(directory / "project.qgs", directory, directory, {"layers": []},
+                                             planner, False, model_enabled=True)
+        self.enterContext(patch("geopilot.agent.sentinel_plan.catalog", return_value=(self.assets, [], None)))
+        for operation in ("2024-06-01 减去 2024-07-01", "早期减晚期", "earlier minus later"):
+            with self.subTest(operation=operation), patch("geopilot.agent.sentinel_plan.review") as review:
+                reply = service.message({"session_id": "sample", "text": PROMPT + "，差值必须按 " + operation + "。"})
+                self.assertEqual(reply["state"], "clarify")
+                self.assertIn("晚期减早期", reply["message"])
+                self.assertNotIn("proposal_id", reply)
+                review.assert_not_called()
 
     def test_verified_graph_must_preserve_explicit_field_and_thresholds(self):
         original = graph(self.rows)
@@ -134,6 +157,7 @@ class SentinelPlanningTests(TestCase):
             "将覆盖阈值从 70% 改为 50%，其他条件保持不变。",
             "请把低覆盖率阈值调整到５０％；其余参数不变。",
             "将覆盖阈值设为 0.5。其他设置沿用上次。",
+            "把上次分析的低覆盖率阈值由 70% 调低到 50%，其他设置保持原样。",
         ):
             with self.subTest(text=text):
                 self.assertEqual(sentinel_plan.revise_parameter(original, text), expected)

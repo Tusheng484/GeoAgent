@@ -605,8 +605,10 @@ class LocalAgent:
                     reply = {"state": "guide", "action": "result", "message": s.last_result["message"],
                              "result": s.last_result["result"], "pending_proposal_id": pending_id}
                     return (self._describe_reply(s, prompt, reply)
-                            if result_question or prompt.strip().startswith(("解释", "复核")) else reply)
-                return {"state": "guide", "message": "当前对话还没有已完成的成果。",
+                            if result_question or explanation or prompt.strip().startswith("复核") else reply)
+                message = ("There is no completed result in this session." if prompt.isascii()
+                           else "当前对话还没有已完成的成果。")
+                return {"state": "guide", "message": message,
                         "pending_proposal_id": pending_id}
             if answer := gis_knowledge.answer(prompt):
                 return {"state": "guide", "message": answer, "pending_proposal_id": pending_id}
@@ -629,6 +631,8 @@ class LocalAgent:
                 s.imagery_state.clear()
                 return self._describe_reply(s, prompt, self._engineering_message(s, prompt, opts))
 
+            if not explanation and (conflict := engineering.reprojection_conflict(prompt, s.inventory.get("working_crs"))):
+                return {"state": "clarify", "message": conflict}
             if not explanation and (issue := self._intent_issue(s, prompt, kind)):
                 if not s.model_enabled:
                     s.task_dialogue.reset()
@@ -1118,7 +1122,7 @@ class LocalAgent:
                 return {"state": "clarify", "action": "project", "message": "这项任务需要已保存的 QGIS 工程。请打开工程或合成示例，系统会保留这条指令。"}
             return {"state": "guide", "message": engineering.GUIDE}
         if kind == "inventory":
-            return engineering.overview(s.inventory)
+            return engineering.overview(s.inventory, prompt)
         if task not in engineering.TASKS:
             return None
         s.drafts = None

@@ -1,7 +1,7 @@
 [general]
 name=GeoPilot
 description=Bind saved QGIS layers for local suitability workflows
-version=1.5.0
+version=2.0.0
 qgisMinimumVersion=3.44
 author=GeoPilot
 email=

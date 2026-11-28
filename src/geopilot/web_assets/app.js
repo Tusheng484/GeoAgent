@@ -46,6 +46,14 @@ function scrollThread() {
   threadScroll.scrollTop = threadScroll.scrollHeight;
 }
 
+function insertReference(reference) {
+  if (input.disabled) return;
+  const existing = input.value.trimEnd();
+  const next = (existing ? existing + " " : "") + reference;
+  if (next.length <= input.maxLength) input.value = next;
+  input.focus();
+}
+
 function flag(id, value, kind = "") {
   $(id).textContent = value;
   $(id).className = "panel-tag" + (kind ? " " + kind : "");
@@ -75,6 +83,18 @@ function controls() {
   $("send-message").disabled = !enabled;
   input.disabled = !enabled;
   suggestions.forEach((node) => { node.disabled = !enabled; });
+  const shortcuts = {
+    "project-overview": state.project,
+    "explain-result": !!state.latestResult,
+    "review-proposal": !!state.proposal,
+    "cancel-proposal": !!state.proposal,
+  };
+  for (const [id, visible] of Object.entries(shortcuts)) {
+    $(id).hidden = !visible;
+    $(id).disabled = !enabled;
+  }
+  $("quick-actions").hidden = !Object.values(shortcuts).some(Boolean);
+  $("layer-list").querySelectorAll("button").forEach((node) => { node.disabled = !enabled; });
   $("binding-form").querySelectorAll("button, input, select").forEach((node) => { node.disabled = !enabled || !state.project; });
   state.taskForm?.querySelectorAll("button, input, select").forEach((node) => { node.disabled = !enabled; });
   if (state.proposal) {
@@ -428,12 +448,24 @@ function renderLayers(data) {
   for (const layer of layers) {
     const row = make("li");
     const line = make("span", "layer-name");
-    line.append(make("i", "layer-dot" + (layer.problem ? " problem" : "")), document.createTextNode(text(layer.label || layer.name || layer.id) || "未命名图层"));
+    const label = text(layer.label || layer.name || layer.id) || "未命名图层";
+    line.append(make("i", "layer-dot" + (layer.problem ? " problem" : "")), document.createTextNode(label));
     row.append(line);
+    const pixel = Array.isArray(layer.pixel_size) && layer.pixel_size.length === 2 ?
+      "像元 " + layer.pixel_size.join(" × ") + "（图层坐标单位）" : "";
     const details = [text(layer.source_name), text(layer.geometry), text(layer.crs), text(layer.vector_id),
       layer.band_count ? layer.band_count + " 波段" : "", Object.keys(layer.spectral_bands || {}).join(" / "),
-      text(layer.acquisition_date), text(layer.problem)].filter(Boolean);
+      text(layer.acquisition_date), pixel, text(layer.problem)].filter(Boolean);
     if (details.length) row.append(make("span", "caption layer-details", details.join(" · ")));
+    if (/^src_\d+$/.test(layer.vector_id || "")) {
+      const use = make("button", "button button-secondary layer-reference", "引用图层");
+      use.type = "button";
+      use.setAttribute("aria-label", "引用图层 " + label);
+      use.addEventListener("click", () => {
+        insertReference(state.sessionMode === "rules" ? "「" + label + "」" : layer.vector_id);
+      });
+      row.append(use);
+    }
     list.append(row);
   }
 }
@@ -763,7 +795,7 @@ function showPreview(data, intent = "") {
   card.append(buttons, status);
   transcript.append(card);
   scrollThread();
-  state.proposal = { id, confirm, revise, status, intent };
+  state.proposal = { id, card, confirm, revise, status, intent };
   confirm.addEventListener("click", () => execute(id));
   revise.addEventListener("click", () => {
     if (state.busy || state.proposal?.id !== id) return;
@@ -771,6 +803,7 @@ function showPreview(data, intent = "") {
     flag("chat-state", "等待修改", "working");
     if (data.fields) renderTaskForm(data);
     else input.focus();
+    controls();
   });
   flag("chat-state", "等待确认", "working");
 }
@@ -875,13 +908,15 @@ async function sendMessage(raw, source = "text") {
   if (source === "remote-demo") options.remote_demo = true;
   if (source !== "resume") {
     tell(intent || (source === "remote-demo" ? "使用合成影像" : "已补充任务信息"), "user");
-    if (intent) input.value = "";
+    if (intent && source !== "shortcut") input.value = "";
   }
   flag("chat-state", "整理中", "working");
   busy(true);
   try {
     const data = await request("/message", { session_id: state.session, text: intent, options }, 120000);
-    if (state.proposal && data.pending_proposal_id !== state.proposal.id) retire("已由后续指令替代。");
+    if (state.proposal && data.pending_proposal_id !== state.proposal.id) {
+      retire(data.action === "cancel" ? "此方案已取消。" : "已由后续指令替代。");
+    }
     if (!data.pending_proposal_id && (data.state !== "guide" || data.action === "cancel")) {
       state.taskForm?.remove();
       state.taskForm = null;
@@ -942,12 +977,12 @@ async function sendMessage(raw, source = "text") {
       if (data.action === "layers") $("project-layers").open = true;
       if (data.action === "result" && state.latestResult) presentResult(state.latestResult);
       if (state.taskForm) transcript.append(state.taskForm);
-      flag("chat-state", "可发送指令", "active");
+      flag("chat-state", state.proposal ? "等待确认" : "可发送指令", state.proposal ? "working" : "active");
     }
   } catch (error) {
     tell(error.message, "error");
     flag("chat-state", "发送失败", "error");
-    if (intent) input.value = intent;
+    if (intent && source !== "shortcut") input.value = intent;
   } finally {
     busy(false);
     if (source === "text" && !state.taskForm && !state.proposal) input.focus();
@@ -1151,11 +1186,7 @@ function showTaskResult(result) {
       const use = make("button", "button button-secondary", "引用此成果");
       use.type = "button";
       use.title = artifact.reference_id;
-      use.addEventListener("click", () => {
-        const prior = input.value.trim();
-        input.value = (prior ? prior + " " : "") + artifact.reference_id;
-        input.focus();
-      });
+      use.addEventListener("click", () => insertReference(artifact.reference_id));
       row.append(use);
     }
     const copy = make("button", "button button-secondary", "复制路径");
@@ -1486,6 +1517,15 @@ for (const button of suggestions) {
   });
 }
 $("new-chat").addEventListener("click", () => { newChat(); });
+$("project-overview").addEventListener("click", () => sendMessage("描述这个工程里的图层", "shortcut"));
+$("explain-result").addEventListener("click", () => sendMessage("解释最近成果", "shortcut"));
+$("cancel-proposal").addEventListener("click", () => sendMessage("取消", "shortcut"));
+$("review-proposal").addEventListener("click", () => {
+  const proposal = state.proposal;
+  if (!proposal) return;
+  proposal.card.scrollIntoView({ block: "nearest" });
+  proposal.confirm.focus();
+});
 $("result-toggle").addEventListener("click", () => {
   if ($("result-panel").hidden) revealResults();
   else openResults(false);

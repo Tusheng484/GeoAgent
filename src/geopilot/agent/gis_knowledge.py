@@ -8,6 +8,8 @@ _PROJECTION = re.compile(
     r"等积|等面积投影|等角投影|\butm\b|高斯[-‐‑–—· ]?克[吕呂]格|gauss[-‐‑–— ]kr[uü]ger|equal[-‐‑–— ]area|conformal"
 )
 _AREA = re.compile(r"\$area|\barea\s*\(|qgis.{0,18}(?:面积|椭球|area)")
+_ANGULAR = re.compile(r"\b4326\b|经纬度|geographic crs|longitude and latitude")
+_AREA_UNITS = re.compile(r"面积|平方米|\barea\b|\bsquare met(?:er|re)s?\b")
 _QUESTION = re.compile(
     r"[?？]|什么是|是什么|是不是|有哪些|如何|怎么|为何|为什么|区别|请问|解释|介绍"
     r"|\b(?:what|why|how|explain|compare|is|are)\b"
@@ -48,7 +50,7 @@ def answer(prompt):
             "QGIS 的 $area 遵循项目椭球和面积单位设置。设定椭球时计算椭球面积，未设椭球时计算平面面积。"
             "area($geometry) 始终按几何自身 CRS 计算平面面积，单位是该坐标单位的平方。"
         )
-    if paragraphs and re.search(r"\b4326\b|经纬度|geographic crs", value):
+    if _ANGULAR.search(value) and (paragraphs or _AREA_UNITS.search(value)):
         paragraphs.append(
             "EPSG:4326 coordinates are angular. For square metres, use ellipsoidal measurement with the area unit "
             "set to square metres, or calculate planar area in an appropriate metre-based projected CRS."

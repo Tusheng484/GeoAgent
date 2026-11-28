@@ -2,7 +2,7 @@
 
 ## 在线影像与地点变化
 
-接入模型后，发送「看看武汉东湖 2023 和 2024 年 10 月的卫星影像变化」。GeoPilot 提取地点和时间，检索 Earth Search Sentinel-2 L2A Collection 1，并优先推荐同一瓦片内云量较低的两景。省略月份时使用两年共同可用的同一月份，历史年份默认 10 月。工作台显示实际检索日期、场景、范围和处理参数，确认后开始计算。使用离线规则时，工作台提供检索表单。公开地名通过 Photon 查找候选，重名地点需要选择。点状地点默认取周边约 6 × 6 km，也可填写 WGS84 矩形。 [Earth Search 集合文档](https://github.com/Element84/earth-search/blob/main/docs/collections/sentinel-2-l2a.md) · [Photon](https://github.com/komoot/photon)
+接入模型后，发送「看看武汉东湖 2023 和 2024 年 10 月的卫星影像变化」。GeoPilot 提取地点和时间，检索 Earth Search Sentinel-2 L2A Collection 1，并优先推荐同一瓦片内云量较低的两景。只有年份时，工作台会建议同一月份供用户核对，历史年份默认 10 月。可在指令中给出完整日期窗口（如 `2024-07-12 至 2024-07-15`）、WGS84 矩形、场景云量上限和 10 米或 20 米网格。分别指定两期的年月时，各自使用对应的月份。工作台显示实际检索日期、场景、范围和处理参数，确认后开始计算。使用离线规则时，工作台提供检索表单。公开地名通过 Photon 查找候选，重名地点需要选择。点状地点默认取周边约 6 × 6 km，也可填写 WGS84 矩形。 [Earth Search 集合文档](https://github.com/Element84/earth-search/blob/main/docs/collections/sentinel-2-l2a.md) · [Photon](https://github.com/komoot/photon)
 
 每期读取 B02、B03、B04、B08、B11、B12 和 SCL 的研究区 COG 区块。GDAL 按首期 UTM 投影生成共同 10 m 或 20 m 网格。最近邻重采样保留原始光谱样本和 SCL 分类。10 m 输出中的 20 m 波段保持原生 20 m 的空间信息。工作台限每次最多两景及 200 万目标网格像元。整景下载通过独立工具执行。 [GDAL Warp 参数](https://gdal.org/en/stable/api/python/utilities.html#osgeo.gdal.WarpOptions)
 

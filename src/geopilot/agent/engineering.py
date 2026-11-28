@@ -60,8 +60,22 @@ THRESHOLD_LABEL = rf"阈值\s*(?:{EDIT_VALUE})?\s*"
 DECIMAL = r"([+-]?(?:\d+(?:\.\d+)?|\.\d+))"
 QUOTED_LAYER = r'[「“"]([^」”"]+)[」”"]'
 EXPLANATION = re.compile(
-    r"^(?:请\s*)?(?:什么是|为[什甚]么|怎么看待|如何理解|(?:帮我)?(?:解释|介绍|描述)(?:一下)?|"
-    r"(?:怎样|怎么|如何)(?:在\s*qgis\s*中|用\s*qgis)|(?:what (?:is|are)|why|explain)\b)"
+    r"^(?:(?:请|please)\s*)?(?:什么是|为[什甚]么|怎么看待|如何理解|(?:帮我)?(?:解释|介绍|描述)(?:一下)?|"
+    r"(?:怎样|怎么|如何)(?:在\s*qgis\s*中|用\s*qgis)|(?:what (?:is|are)|why|explain|interpret)\b)"
+)
+PROJECT_DESCRIPTION = re.compile(
+    r"(?:(?:请|帮我)\s*)?(?:描述|介绍|解释|概述|说说)(?:一下)?\s*"
+    r"(?:这个|这份|这些|这批|当前|已加载的)?(?:工程(?:里|中|内)?|数据|图层)"
+    r"(?:的?(?:特征|特点|概况|图层|数据|元数据))?"
+    r"|(?:please\s+)?(?:describe|summari[sz]e|explain)\s+(?:the\s+|this\s+|current\s+|loaded\s+)*"
+    r"(?:project(?: layers| data)?|layers|dataset|data)"
+)
+RESULT_READ = re.compile(
+    r"(?:请\s*)?(?:查看|解释|复核)(?:一下)?(?:上次|刚才|最近|上一轮)的?\s*"
+    r"(?:(?:ndvi|遥感|矢量|选址)\s*)?(?:结果|成果)"
+    r"|(?:please\s+)?(?:show|view|explain|interpret|review)\s+(?:me\s+)?(?:the\s+)?"
+    r"(?:(?:last|latest|previous|most recent)\s+)?(?:(?:ndvi|imagery|vector|analysis)\s+)?"
+    r"results?(?:\s+(?:from|in)\s+(?:this|the current)\s+(?:project|session))?"
 )
 NDVI = re.compile(r"(?<![a-z])ndvi(?![a-z])|归一化植被指数")
 URBAN_GROWTH = r"城市扩张|建成区扩张|建设用地扩张|urban (?:expansion|growth)"
@@ -74,6 +88,10 @@ SOURCE_EDIT = re.compile(
     r"(?:原(?:始|有)?(?:图层|数据|文件)|源(?:图层|数据|文件)|(?:当前)?工程中(?:的)?[^，,。；;\n]{0,10}"
     r"(?:图层|数据|属性|(?:地块|宗地)(?:边界|记录|[。.!！]?$)))"
     r"|写回|回写|\b(?:overwrite|edit in place|write back to)\b"
+)
+REPROJECT_TARGET = re.compile(
+    r"(?:重投影\s*(?:到|为|至|成)|(?:坐标|投影)转换\s*(?:到|为|至|成)|\breproject\b[^,.;]{0,40}?\b(?:to|into)\b)"
+    r"\s*epsg\s*:\s*(\d+)\b"
 )
 
 
@@ -98,6 +116,16 @@ def unsupported_execution(prompt):
     return "\n\n".join(messages) or None
 
 
+def reprojection_conflict(prompt, working_crs):
+    value = unicodedata.normalize("NFKC", prompt).casefold()
+    for code in REPROJECT_TARGET.findall(re.sub(QUOTED_LAYER, "", value)):
+        requested = f"EPSG:{code}"
+        if working_crs and working_crs.upper() != requested:
+            return (f"请求的目标坐标系是 {requested}。当前重投影工具输出到工程工作坐标系 {working_crs}。"
+                    "可按工程坐标系执行分析，再在 QGIS 中将成果另存为所需的坐标系。请确认要执行的步骤。")
+    return None
+
+
 def route(prompt):
     value = unicodedata.normalize("NFKC", prompt).strip().casefold()
     if re.fullmatch(r"(?:取消(?:任务|本轮|这次分析)?|重置|重新开始|cancel|reset)[。.!！]?", value):
@@ -108,8 +136,10 @@ def route(prompt):
         return "vector_guide", value
     if value in {"遥感任务", "遥感影像"}:
         return "remote_choice", value
-    if re.fullmatch(r"(?:查看|解释|复核)(?:上次|最近|上一轮)(?:的)?(?:结果|成果)[。.]?", value):
+    if RESULT_READ.fullmatch(value.rstrip("。.!！?？")):
         return "result", value
+    if PROJECT_DESCRIPTION.fullmatch(value.rstrip("。.!！?？")):
+        return "inventory", value
     goal = re.sub(QUOTED_LAYER, "", value)
     matches = [kind for kind, pattern in PATTERNS.items() if re.search(pattern, goal)]
     if NDVI.search(goal):
@@ -143,10 +173,39 @@ def _source_root(paths):
         raise ValueError("请将本次任务的源文件放在同一个本地磁盘。") from error
 
 
-def overview(inventory):
+def overview(inventory, prompt=""):
     rows = inventory["layers"]
     available = sum(not row.get("problem") for row in rows)
-    return {"state": "guide", "message": f"工程坐标系为 {inventory['working_crs']}。已检查 {len(rows)} 个图层，其中 {available} 个可参与当前工具链。展开工程图层可查看数据类型、坐标系和具体问题。", "action": "layers"}
+    english = not re.search(r"[\u3400-\u9fff]", prompt) and bool(prompt)
+    crs = inventory["working_crs"]
+    if english:
+        message = f"Project CRS: {crs}. Checked {len(rows)} layers, with {available} available for analysis."
+    else:
+        message = f"工程坐标系为 {crs}。已检查 {len(rows)} 个图层，其中 {available} 个可参与当前工具链。"
+    geometry_labels = {"point": "点", "line": "线", "polygon": "面", "raster": "栅格"}
+    lines = []
+    for row in rows[:12]:
+        geometry = row.get("geometry")
+        details = [geometry if english else geometry_labels.get(geometry, geometry), row.get("crs")]
+        if fields := row.get("fields"):
+            details.append(("Fields " if english else "字段 ") + ", ".join(fields[:8]))
+        if day := row.get("acquisition_date"):
+            details.append(day)
+        if size := row.get("size"):
+            details.append(f"{size[0]} × {size[1]} px")
+        if pixel := row.get("pixel_size"):
+            details.append((f"Pixel size {pixel[0]:g} × {pixel[1]:g} (CRS units)" if english
+                            else f"像元 {pixel[0]:g} × {pixel[1]:g}（图层坐标单位）"))
+        if bands := row.get("spectral_bands"):
+            details.append(", ".join(f"{label}={number}" for label, number in bands.items()))
+        elif count := row.get("band_count"):
+            details.append(f"{count} band(s)" if english else f"{count} 个波段")
+        if problem := row.get("problem"):
+            details.append(problem)
+        lines.append(" · ".join(part for part in [row["label"], *details] if part))
+    if len(rows) > 12:
+        lines.append("Open the layers panel for the full inventory." if english else "展开工程图层可查看完整清单。")
+    return {"state": "guide", "message": "\n".join([message, *lines]), "action": "layers"}
 
 
 @dataclass

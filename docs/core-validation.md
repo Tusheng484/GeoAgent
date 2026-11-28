@@ -1,6 +1,6 @@
 # GeoPilot 核心流程验收记录
 
-当前交付版本为 1.5.0。本机基准使用 Windows、QGIS 3.44.8 LTR、GDAL 3.12.2、PROJ 9.8.0。以下选址结果来自米制投影的合成工程。真实数据和供应商测试记录见[联调指南](real-data-api-testing.md)。
+当前交付版本为 2.0.0。本机基准使用 Windows、QGIS 3.44.8 LTR、GDAL 3.12.2、PROJ 9.8.0。以下选址结果来自米制投影的合成工程。真实数据和供应商的结果及复现流程见 [2.0.0 验收](v2-release-validation.md) 与 [联调指南](real-data-api-testing.md)。
 
 ## 已验收的路径
 

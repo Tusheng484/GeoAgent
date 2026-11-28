@@ -21,6 +21,25 @@ years 是用户明确的一个或两个年份，若明确使用今年/去年，�
 
 
 _UNSUPPORTED_SCOPE = re.compile(r"年度(?:均值|平均|统计|合成)|时间序列|逐月|整年(?:统计|平均)|全湖|湖界|湖岸线")
+_ISO_DATE = r"(?<!\d)20\d{2}-\d{2}-\d{2}(?!\d)"
+_CLOUD_LIMIT = re.compile(r"(?:云量(?:上限)?|cloud(?: cover)?(?: limit)?)\s*"
+                          r"(?:低于|小于|不超过|最多|不高于|调整[到为]|改[为成]|设为|为|at most|under|below|to|≤|<=|<)?"
+                          r"\s*(-?\d+(?:\.\d+)?)\s*%", re.I)
+_RESOLUTION = re.compile(r"(?:分辨率|像元(?:大小)?|resolution|pixel size)\s*(?:调整[到为]|改[为成]|为|设为|of|to|=|:)?\s*"
+                          r"(-?\d+(?:\.\d+)?)\s*(?:米|met(?:er|re)s?\b|m\b)|"
+                          r"(-?\d+(?:\.\d+)?)\s*[- ]?\s*(?:米|met(?:er|re)s?\b|m\b)"
+                          r"\s*(?:分辨率|像元|resolution|pixels?\b)", re.I)
+_WGS84_BOX = re.compile(r"WGS\s*84\s*[^0-9+\-]{0,28}"
+                        r"([+-]?\d{1,3}(?:\.\d+)?(?:\s*[,，]\s*[+-]?\d{1,3}(?:\.\d+)?){3})(?![\d.])", re.I)
+_MONTH_NAMES = ("January", "February", "March", "April", "May", "June", "July", "August",
+                "September", "October", "November", "December")
+_MONTH_WORD = r"\b(?:" + "|".join(_MONTH_NAMES) + r")\b"
+_MONTH_NUMBER = r"(?<!\d)(?:1[0-2]|0?[1-9])(?=\s*月)"
+_MONTH_NAME = re.compile(rf"({_MONTH_WORD})\s+(20\d{{2}})\b", re.I)
+_YEAR_MONTH = re.compile(rf"(?<!\d)(20\d{{2}})\s*年\s*({_MONTH_NUMBER})")
+_SHARED_YEAR_CN = re.compile(rf"(?<!\d)(20\d{{2}})\s*年\s*((?:{_MONTH_NUMBER}\s*月\s*[和与及、]\s*)+{_MONTH_NUMBER}\s*月)")
+_SHARED_YEAR_EN = re.compile(rf"((?:{_MONTH_WORD}\s*(?:,|and)\s*)+{_MONTH_WORD})\s+(20\d{{2}})\b", re.I)
+_PERIOD_KEYS = ("start_a", "end_a", "start_b", "end_b")
 
 
 def route(text):
@@ -38,7 +57,9 @@ def route(text):
 
 def refines(text):
     return bool(re.match(r"(?:请\s*)?(?:(?:把|将|改|换|调整)\s*)?(?:地点|云量|云量上限|分辨率|研究范围|时段|年份|月份)"
-                         r"|^(?:只看|用)\s*\d+\s*月", text.strip()))
+                         r"|^(?:只看|用)\s*\d+\s*月"
+                         r"|(?:please\s+)?(?:set|change|adjust)\s+(?:the\s+)?(?:cloud|resolution|pixel size)\b",
+                         text.strip(), re.I))
 
 
 def answers_pending(text, state):
@@ -55,53 +76,127 @@ def answers_pending(text, state):
                     and not re.search(r"ndvi|覆盖|阈值|提取|计算|分析|画图|更新|方案|结果", value, re.I)))
 
 
-def _period_fields(values, first, second=None, month=10):
-    values.update(start_a=f"{first:04d}-{month:02d}-01", end_a=f"{first:04d}-{month:02d}-{monthrange(first, month)[1]}")
-    if second:
-        values.update(start_b=f"{second:04d}-{month:02d}-01", end_b=f"{second:04d}-{month:02d}-{monthrange(second, month)[1]}")
+def _month_window(year, month):
+    prefix = f"{year:04d}-{month:02d}"
+    return f"{prefix}-01", f"{prefix}-{monthrange(year, month)[1]}"
+
+
+def _explicit_periods(text):
+    dates = re.findall(_ISO_DATE, text)
+    if not dates:
+        return ()
+    intervals = re.findall(rf"({_ISO_DATE})\s*(?:至|到|–|—|to|\s-\s)\s*({_ISO_DATE})", text, re.I)
+    if intervals:
+        if len(intervals) > 2 or len(dates) != 2 * len(intervals):
+            raise ValueError("请在表单填写一到两个完整的日期窗口。")
+    elif len(dates) <= 2:
+        intervals = [(day, day) for day in dates]
+    else:
+        raise ValueError("在线影像最多支持两个日期窗口，请选择要比较的两期。")
+    periods = sorted(imagery._period(*window) for window in intervals)
+    if len(periods) == 2 and periods[0][1] >= periods[1][0]:
+        raise ValueError("A 期应早于 B 期，两期时段不能重叠。")
+    return periods
 
 
 def defaults(text, parsed=None, prior=None):
     value = unicodedata.normalize("NFKC", text)
-    years = sorted({int(year) for year in re.findall(r"(?<!\d)20\d{2}(?!\d)", value)})
-    month = re.search(r"(?<!\d)(1[0-2]|0?[1-9])\s*月", value)
-    cloud = re.search(r"云量\s*(?:低于|小于|不超过|≤|<=|<|为)?\s*(\d+(?:\.\d+)?)\s*%", value)
+    periods = _explicit_periods(value)
+    years = sorted({int(year) for year in re.findall(r"(?<![\d.])20\d{2}(?![\d.])", value)})
+    month = re.search(_MONTH_NUMBER, value)
+    english_month = _MONTH_NAME.search(value)
+    explicit_month = int(month[0]) if month else (
+        _MONTH_NAMES.index(english_month[1].title()) + 1 if english_month else None
+    )
+    qualified_months = {(int(year), int(number)) for year, number in _YEAR_MONTH.findall(value)}
+    qualified_months.update((int(year), _MONTH_NAMES.index(name.title()) + 1)
+                            for name, year in _MONTH_NAME.findall(value))
+    for year, months in _SHARED_YEAR_CN.findall(value):
+        qualified_months.update((int(year), int(number)) for number in re.findall(_MONTH_NUMBER, months))
+    for months, year in _SHARED_YEAR_EN.findall(value):
+        qualified_months.update((int(year), _MONTH_NAMES.index(name.title()) + 1)
+                                for name in re.findall(_MONTH_WORD, months, re.I))
+    cloud, resolution, box = _CLOUD_LIMIT.search(value), _RESOLUTION.search(value), _WGS84_BOX.search(value)
     values = {"cloud": 30, "resolution": 10, **(prior or {})}
+    origins = dict(values.get("origins", {}))
+    origins.setdefault("cloud", "产品默认")
+    origins.setdefault("resolution", "产品默认")
+    values["origins"] = origins
     if "东湖" in value and "武汉" in value:
         values.update(place="武汉东湖", bbox=", ".join(map(str, imagery.EAST_LAKE)))
+        values.pop("geocoded", None)
+        origins["bbox"] = "内置参考矩形，非实际湖界"
     current = date.today().year
+    if not periods and len(years) > 2:
+        raise ValueError("在线影像最多支持两个年份，请选择要比较的两期。")
+    if not periods and len(qualified_months) > 2:
+        raise ValueError("在线影像最多支持两个日期窗口，请选择要比较的两期。")
+    if not periods and any(not 2017 <= year <= current for year in years):
+        raise ValueError(f"请选用 2017 至 {current} 年的影像。")
     if len(years) not in (1, 2):
         years = [current - 1, current] if re.search(r"过去两年|近两年|最近两年|两年.{0,4}变化|去年和今年|今年和去年", value) else []
+    target_month = explicit_month
     if parsed is not None:
         if not isinstance(parsed, dict) or set(parsed) - {"place", "years", "month", "cloud", "bbox"}:
             raise ValueError("模型的影像需求格式无效，请补充地名和年份。")
         place = parsed.get("place")
-        if type(place) is str and 1 <= len(place) <= 100 and re.fullmatch(r"[\w .,'’·()\-，]+", place):
+        change_area = not prior or not (prior.get("place") or prior.get("bbox")) or bool(
+            re.match(r"(?:请\s*)?(?:(?:把|将|改|换|调整)\s*)?(?:地点|研究范围)", value)
+        )
+        if change_area and type(place) is str and 1 <= len(place) <= 100 and re.fullmatch(r"[\w .,'’·()\-，]+", place):
             if place != values.get("place") and not ("武汉" in place and "东湖" in place and values.get("place") == "武汉东湖"):
                 values.pop("bbox", None)
                 values.pop("geocoded", None)
+                origins.pop("bbox", None)
             values["place"] = place
-        if "bbox" in parsed:
+        if change_area and not box and "bbox" in parsed:
             values["bbox"] = ", ".join(map(str, imagery.bounds(parsed["bbox"])))
+            values.pop("geocoded", None)
+            origins["bbox"] = "模型提取，待核对"
         model_years = parsed.get("years")
-        if (not years and isinstance(model_years, list) and 1 <= len(model_years) <= 2
+        if (not years and (not prior or not prior.get("start_a") or re.search(r"今年|去年|月份|年份|时段", value))
+                and isinstance(model_years, list) and 1 <= len(model_years) <= 2
                 and all(type(year) is int and 2017 <= year <= current for year in model_years)):
             years = sorted(set(model_years))
         n = parsed.get("month")
-        target_month = int(month[1]) if month else n if type(n) is int and 1 <= n <= 12 else None
-        if type(parsed.get("cloud")) in (int, float) and 0 <= parsed["cloud"] <= 100:
+        if target_month is None and type(n) is int and 1 <= n <= 12:
+            target_month = n
+        if not cloud and not prior and type(parsed.get("cloud")) in (int, float) and 0 <= parsed["cloud"] <= 100:
             values["cloud"] = parsed["cloud"]
-    else:
-        target_month = int(month[1]) if month else None
-    if cloud and 0 <= float(cloud[1]) <= 100:
+            origins["cloud"] = "模型建议，待核对"
+    if box:
+        values["bbox"] = ", ".join(map(str, imagery.bounds(tuple(float(x) for x in re.split(r"[,，]", box[1])))))
+        values.pop("geocoded", None)
+        origins["bbox"] = "来自指令"
+    if cloud:
+        if not 0 <= float(cloud[1]) <= 100:
+            raise ValueError("云量上限需为 0–100%。")
         values["cloud"] = float(cloud[1])
-    if not years and target_month and prior:
+        origins["cloud"] = "来自指令"
+    if resolution:
+        metres = float(resolution[1] or resolution[2])
+        if metres not in (10, 20):
+            raise ValueError("目标像元为 10 米或 20 米。")
+        values["resolution"] = int(metres)
+        origins["resolution"] = "来自指令"
+    if not years and explicit_month and prior:
         years = [int(prior[key][:4]) for key in ("start_a", "start_b") if prior.get(key)]
-    if years and all(2017 <= year <= current for year in years):
-        aligned_month = target_month or (10 if years[-1] < current or date.today().month > 10 else max(1, date.today().month - 1))
-        values.pop("start_b", None)
-        values.pop("end_b", None)
-        _period_fields(values, *years, month=aligned_month)
+    period_origin = "来自指令中的完整日期"
+    if not periods and len(qualified_months) == 2:
+        periods = [_month_window(*pair) for pair in sorted(qualified_months)]
+        period_origin = "来自指令中的年月"
+    elif not periods and years:
+        aligned_month = target_month or (10 if years[-1] < current or date.today().month > 10
+                                        else max(1, date.today().month - 1))
+        periods = [_month_window(year, aligned_month) for year in years]
+        period_origin = "来自指令中的年月" if explicit_month else "候选同月窗口，待确认"
+    if periods:
+        for key in _PERIOD_KEYS:
+            values.pop(key, None)
+            origins.pop(key, None)
+        for key, day in zip(_PERIOD_KEYS, (day for pair in periods for day in pair)):
+            values[key] = day
+            origins[key] = period_origin
     return values
 
 
@@ -164,28 +259,16 @@ def plan(state, text, fields, qgis, planner=None):
         previous = state.get("values") if answers_pending(text, state) and not route(text) else None
         turns = (*state.get("turns", ()), text)[-3:] if previous else (text,)
         parsed = planner.propose_imagery(turns) if planner else None
-        values = defaults(text, parsed, previous)
-        readable = unicodedata.normalize("NFKC", text)
-        has_month = bool(re.search(r"(?<!\d)(?:1[0-2]|0?[1-9])\s*月", readable))
-        origins = dict((previous or {}).get("origins", {}))
-        origins.setdefault("cloud", "产品默认")
-        origins.setdefault("resolution", "产品默认")
-        if re.search(r"云量.{0,10}\d+\s*%", readable):
-            origins["cloud"] = "来自指令"
-        elif parsed and "cloud" in parsed and not previous:
-            origins["cloud"] = "模型建议，待核对"
-        if values.get("place") == "武汉东湖" and values.get("bbox") and not (parsed and parsed.get("bbox")):
-            origins["bbox"] = "内置参考矩形，非实际湖界"
-        elif parsed and "bbox" in parsed:
-            origins["bbox"] = "模型提取，待核对"
-        if values.get("start_a"):
-            for key in ("start_a", "end_a", "start_b", "end_b"):
-                if key in values and (has_month or not previous):
-                    origins[key] = "来自指令中的年月" if has_month else "候选同月窗口，待确认"
-        values["origins"] = origins
+        try:
+            values = defaults(text, parsed, previous)
+        except ValueError as exc:
+            values = previous if previous else {"cloud": 30, "resolution": 10}
+            state.clear()
+            state.update(values=values, pending=True)
+            return _form(values if qgis else {**values, "qgis_root": ""}, str(exc)), None
         state.update(values=values, turns=turns, pending=True)
         state.pop("scenes", None)
-        if values.get("start_b") and not has_month and not previous:
+        if values.get("start_b") and values["origins"].get("start_b") == "候选同月窗口，待确认":
             return _form(values if qgis else {**values, "qgis_root": ""},
                          "当前支持比较同季两景，不能由两景推断整年变化。请核对或修改月份、日期和矩形研究区。"
                          "只有接受该口径后再检索；若需要年度统计、时间序列或湖界，请说明。"), None

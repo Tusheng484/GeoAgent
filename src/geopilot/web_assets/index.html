@@ -129,6 +129,12 @@
             <div class="transcript" id="transcript" role="log" aria-label="工程对话" aria-live="polite" aria-relevant="additions text"></div>
           </div>
         <div class="composer">
+          <div class="suggestions quick-actions" id="quick-actions" role="group" aria-label="当前对话操作" hidden>
+            <button class="button button-secondary" id="project-overview" type="button" hidden>工程概览</button>
+            <button class="button button-secondary" id="explain-result" type="button" hidden>解释最近成果</button>
+            <button class="button button-secondary" id="review-proposal" type="button" hidden>查看待确认方案</button>
+            <button class="button button-secondary" id="cancel-proposal" type="button" hidden>取消方案</button>
+          </div>
           <div class="suggestions" id="revision-suggestions" aria-label="选址修订示例" hidden>
             <button class="suggestion" type="button" data-suitability-prompt="进一步排除距离河流100米以内的区域">追加河流限制</button>
             <button class="suggestion" type="button" data-suitability-prompt="把主要道路距离改为800米">调整道路距离</button>

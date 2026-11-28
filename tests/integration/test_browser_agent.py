@@ -454,6 +454,8 @@ class BrowserAgentAcceptance(TestCase):
         self.assertIn("connect-src 'self'", headers["Content-Security-Policy"])
         self.assertEqual(headers["X-Frame-Options"], "DENY")
         self.assertIn(b"app.js", index)
+        for shortcut in (b"project-overview", b"explain-result", b"review-proposal", b"cancel-proposal"):
+            self.assertIn(b'id="' + shortcut + b'"', index)
         self.assertEqual(self._request("GET", "/app.js")[0], 200)
         self.assertEqual(self._request("GET", "/style.css")[0], 200)
 

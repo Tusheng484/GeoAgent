@@ -105,6 +105,7 @@ input::placeholder, textarea::placeholder { color: #5e7469; }
 .layer-dot { display: inline-block; flex: 0 0 7px; width: 7px; height: 7px; border-radius: 2px; background: #588e72; }
 .layer-dot.problem { background: #b08446; }
 .layer-details { display: block; margin: 1px 0 0 14px; font-size: 11px; line-height: 1.45; }
+.layer-list .layer-reference { margin: 5px 0 0 14px; padding: 4px 8px; }
 #bindings { border-top: 1px solid var(--line); margin-top: 9px; padding-top: 12px; }
 summary { color: var(--green); font-size: 12px; font-weight: 750; }
 .binding-check { display: flex; gap: 7px; align-items: start; }
@@ -162,6 +163,7 @@ summary { color: var(--green); font-size: 12px; font-weight: 750; }
 .task-checkbox input { width: 15px; flex: 0 0 auto; margin: 2px 0 0; accent-color: var(--green); }
 .composer { padding: 8px clamp(16px, 3vw, 32px) 14px; background: var(--paper); }
 .suggestions { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 9px; }
+.quick-actions .button { padding: 6px 9px; }
 .suggestion { border: 1px solid var(--line); border-radius: 99px; background: #fff; padding: 5px 8px; color: var(--green); font-size: 11px; }
 .suggestion:hover:not(:disabled) { background: var(--mint); }
 .composer-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 7px; align-items: end; border: 1px solid #cbdad0; border-radius: 15px; padding: 8px 10px 10px; background: var(--card); box-shadow: 0 3px 12px #17252009; }

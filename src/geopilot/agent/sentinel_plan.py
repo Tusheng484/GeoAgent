@@ -74,12 +74,12 @@ PARCEL_ANALYSIS = re.compile(
     r"|\b(?:summari[sz]e|aggregate|per|by)\b.{0,20}\bparcels?\b"
 )
 PARAMETER_EDIT = re.compile(
-    r"(?:请\s*)?(?:(?:把|将)\s*)?(?:(?:上次|上一轮)(?:的)?\s*)?"
+    r"(?:请\s*)?(?:(?:把|将)\s*)?(?:(?:上次|上一轮)(?:分析)?(?:的)?\s*)?"
     r"(?P<parameter>(?:低)?覆盖(?:率)?(?:阈值)?|(?:ndvi\s*)?变化阈值|阈值)\s*"
-    r"(?:从\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*%?\s*)?"
-    r"(?:改[为成]|调整[为到]|设(?:置)?为|[=:])\s*(?P<number>[+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*(?P<percent>%)?"
+    r"(?:[从由]\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*%?\s*)?"
+    r"(?:改[为成]|调(?:整|低|高)[为到]|设(?:置)?为|[=:])\s*(?P<number>[+-]?(?:\d+(?:\.\d+)?|\.\d+))\s*(?P<percent>%)?"
     r"(?:\s*[,;。]\s*(?:其余|其他|其它)(?:条件|参数|设置|配置)"
-    r"\s*(?:都|均)?(?:保持不变|不变|沿用上次|维持原样))?[。.!！]?"
+    r"\s*(?:都|均)?(?:保持不变|不变|沿用上次|维持原样|保持原样))?[。.!！]?"
 )
 ASSET_ROLE = r"较早|较晚|早期|晚期|[ab]\s*期|研究区|地块|宗地|标识字段|唯一标识|波段|红光|近红外|scl"
 ASSET_BIND = r"使用|选择|改用|用|选|改[为成]|设为|是|为|=|:"
@@ -108,7 +108,18 @@ def asks_for_scl(prompt):
 
 _FIELD_STATS = re.compile(r"(?:按|以)\s*([a-z_][a-z0-9_]*|f\d{2})\s*(?:字段)?\s*(?:统计|汇总)")
 _PERIOD = re.compile(r"早期|晚期|较早(?:期)?|较晚(?:期)?|\bearlier\b|\blater\b")
-_DATE = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
+_DATE_TEXT = r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)"
+_DATE = re.compile(_DATE_TEXT)
+_SUBTRACTION = r"\s*(?:减去?|minus|\u2212|\s-\s)\s*"
+_DATED_DELTA = re.compile(rf"({_DATE_TEXT}){_SUBTRACTION}({_DATE_TEXT})")
+_REVERSE_DELTA = re.compile(rf"(?:早期|较早(?:期)?|\bearlier\b){_SUBTRACTION}(?:晚期|较晚(?:期)?|\blater\b)")
+_PAIR_REF = r'(?:s2_\d+|(?:scene|scl)_[a-z0-9_]+|[「“"][^」”"]+[」”"])'
+_NAMED_PAIR = re.compile(
+    rf"(?<![a-z0-9_])({_PAIR_REF})(?![a-z0-9_])(?:\s*\({_DATE_TEXT}\))?"
+    rf"\s*(?:的?反射率(?:栅格)?)?\s*(?:配(?:对|合)?|搭配|使用|用|掩膜|with)\s*"
+    rf"(?:同期|早期|晚期|较早|较晚)?\s*({_PAIR_REF})(?![a-z0-9_])"
+)
+_NEGATED = re.compile(r"(?:不要|不应|避免|不使用|do not|don't|never)\s*(?:把|将|用|计算|使用)?\s*$")
 
 
 def claims_local_scl(prompt):
@@ -120,8 +131,33 @@ def claims_local_scl(prompt):
 def explicit_requirements(turns, assets):
     """Resolve explicit requests only from the reviewed local catalog."""
     bindings, field, limits = {}, None, {}
+    by_name = {}
+    for item in assets.values():
+        for token in {item.id, item.label, item.path.stem}:
+            key = unicodedata.normalize("NFKC", token).casefold()
+            by_name.setdefault(key, set()).add(item.id)
     for prompt in turns:
         value = unicodedata.normalize("NFKC", prompt).casefold()
+        if value and prompt == turns[-1]:
+            for match in _REVERSE_DELTA.finditer(value):
+                if not _NEGATED.search(value[:match.start()]):
+                    _object("地块 NDVI 差值固定为晚期减早期。当前请求为早期减晚期，请确认是否改用支持的方向。")
+            for match in _DATED_DELTA.finditer(value):
+                if _NEGATED.search(value[:match.start()]):
+                    continue
+                if match[1] <= match[2]:
+                    _object("地块 NDVI 差值固定为晚期减早期。请核对相减顺序并使用两个不同日期。")
+                bindings[0, "date"], bindings[1, "date"] = match[2], match[1]
+            for match in _NAMED_PAIR.finditer(value):
+                if _NEGATED.search(value[:match.start()]):
+                    continue
+                first, second = (by_name.get(match[i].strip('「」“”"'), set()) for i in (1, 2))
+                if len(first) != 1 or len(second) != 1:
+                    continue
+                pair = {item.kind: item for item in (assets[next(iter(first))], assets[next(iter(second))])}
+                spectral, mask = pair.get("spectral_stack"), pair.get("scl")
+                if spectral and mask and (spectral.pair != mask.pair or spectral.crs != mask.crs):
+                    _object(_pair_conflict(spectral, mask))
         if match := _FIELD_STATS.search(value):
             field = match[1]
         for key, pattern in (
@@ -138,9 +174,7 @@ def explicit_requirements(turns, assets):
             clause = value[period.end():periods[i + 1].start() if i + 1 < len(periods) else len(value)]
             role = 0 if "早" in period[0] or period[0] == "earlier" else 1
             named_assets = set(re.findall(r"(?<![a-z0-9_])(?:s2_\d+|scl_[a-z0-9_]+|scene_[a-z0-9_]+)(?![a-z0-9_])", clause))
-            known = {unicodedata.normalize("NFKC", t).casefold() for item in assets.values()
-                     for t in (item.id, item.path.stem, item.label)}
-            if missing := named_assets - known:
+            if missing := named_assets - by_name.keys():
                 _object(f"未找到指定的已核验影像：{'、'.join(sorted(missing))}。请确认本机图层编号。")
             for kind in ("spectral_stack", "scl"):
                 explicit = []

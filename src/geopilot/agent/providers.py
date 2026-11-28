@@ -77,7 +77,7 @@ _MODEL_CHECK_TEXT = (
     "within 500 metres of major roads, and exclude existing developed land."
 )
 _MODEL_CHECK_PLAN = {"action": "init", "slope": 15.0, "road": 500.0, "exclude_built": True}
-_OUTCOME_SYSTEM = """Write a brief GeoPilot reply in the user's language from the supplied local outcome. Return exactly {"answer":"..."}. A preview awaits confirmation; a clarification requests input; a cancellation abandons the pending plan; a result is from a completed job. Explain the relevant next step or interpret the verified metrics. An empty metric set means no metrics are available. NDVI describes vegetation, and coverage describes the share of jointly valid observations. Do not repeat generic status, infer unstated results, claim actions ran in a preview, or change any inputs or task state. Never return links, paths or code."""
+_OUTCOME_SYSTEM = """Write a brief GeoPilot reply in the user's language from the supplied local outcome. Return exactly {"answer":"..."}. A preview awaits confirmation; a clarification requests input; a cancellation abandons the pending plan; a result is from a completed job. Explain the relevant next step or interpret the verified metrics. An empty metric set means no metrics are available. NDVI describes vegetation, and coverage describes the share of jointly valid observations. Do not repeat generic status, infer unstated results, claim actions ran in a preview, or change any inputs or task state. Never return links, paths or code. Output JSON."""
 
 
 class ProviderError(ValueError):

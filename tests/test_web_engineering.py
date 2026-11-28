@@ -88,6 +88,73 @@ class EngineeringConversationTest(TestCase):
             self.assertIn("无法", self.send("比较武汉东湖 2023 和 2024 的年度统计")["message"])
             search.assert_not_called()
 
+    def test_online_search_keeps_explicit_dates_resolution_and_cloud(self):
+        from geopilot.agent.providers import ModelPlanner
+        from geopilot.tools.imagery import Scene
+
+        session = self.agent.session(self.sid)
+        session.model_enabled = True
+        session.planner = ModelPlanner(lambda _: (
+            '{"bbox":[-122.167,47.638,-122.1645,47.64],"years":[2024],"month":7,"cloud":30}'
+        ))
+        scene = Scene("early", "2024-07-13T19:14:29Z", 2, 32610, {})
+        with patch("geopilot.tools.imagery.search_imagery", return_value=[scene]) as search:
+            response = self.send(
+                "请搜索 WGS84 -122.1670, 47.6380, -122.1645, 47.6400 "
+                "2024-07-12 至 2024-07-15 的公开 Sentinel-2 影像，"
+                "场景云量不超过 35%，目标分辨率 20 米。"
+            )
+
+        self.assertEqual(response["state"], "preview", response)
+        search.assert_called_once_with((-122.167, 47.638, -122.1645, 47.64), "2024-07-12", "2024-07-15", 35)
+        self.assertEqual(session.proposal["resolution"], 20)
+        with patch("geopilot.tools.imagery.search_imagery", return_value=[scene]) as search:
+            response = self.send("把云量上限调整到 25%，其他条件保持不变。")
+        self.assertEqual(response["state"], "preview", response)
+        search.assert_called_once_with((-122.167, 47.638, -122.1645, 47.64), "2024-07-12", "2024-07-15", 25)
+        self.assertEqual(session.proposal["resolution"], 20)
+
+    def test_online_search_clarifies_invalid_conditions_before_catalog(self):
+        from geopilot.agent.providers import ModelPlanner
+
+        session = self.agent.session(self.sid)
+        session.model_enabled = True
+        session.planner = ModelPlanner(lambda _: '{"place":"武汉东湖","years":[2024],"month":10,"cloud":100}')
+        prefix = "搜索武汉东湖公开 Sentinel-2 影像，"
+        for detail, expected in (
+            ("2024 年 10 月，云量不超过 150%。", "0–100"),
+            ("2024 年 10 月，分辨率 5 米。", "10 米或 20 米"),
+            ("2022、2023 和 2024 年 10 月。", "两个年份"),
+            ("2024-02-30 至 2024-03-01。", "日期"),
+        ):
+            with self.subTest(detail=detail), patch("geopilot.tools.imagery.search_imagery") as search:
+                response = self.send(prefix + detail)
+                self.assertEqual(response["state"], "clarify", response)
+                self.assertIn(expected, response["message"])
+                self.assertNotIn("proposal_id", response)
+                search.assert_not_called()
+
+    def test_online_search_preserves_two_separately_specified_months(self):
+        from geopilot.agent.providers import ModelPlanner
+        from geopilot.tools.imagery import Scene
+
+        session = self.agent.session(self.sid)
+        session.model_enabled = True
+        session.planner = ModelPlanner(lambda _: (
+            '{"place":"武汉东湖","bbox":[114.34,30.52,114.44,30.59],"years":[2024],"month":7}'
+        ))
+        early = Scene("early", "2024-07-13T19:14:29Z", 2, 32610, {})
+        late = Scene("late", "2024-08-29T19:07:49Z", 1, 32610, {})
+        for prompt in ("搜索武汉东湖 Sentinel-2 影像，比较 2024 年 7 月和 2024 年 8 月。",
+                       "搜索武汉东湖 Sentinel-2 影像，比较 2024 年 7 月和 8 月。",
+                       "Search Sentinel-2 imagery over Wuhan East Lake for July and August 2024."):
+            with self.subTest(prompt=prompt), patch("geopilot.tools.imagery.search_imagery",
+                                                    side_effect=([early], [late])) as search:
+                response = self.send(prompt)
+                self.assertEqual(response["state"], "preview", response)
+                self.assertEqual([call.args[1:3] for call in search.call_args_list],
+                                 [("2024-07-01", "2024-07-31"), ("2024-08-01", "2024-08-31")])
+
     def test_unsupported_remote_method_does_not_fall_through_to_ndvi(self):
         response = self.send("用 NDVI 自动提取城市扩张")
         self.assertEqual(response["state"], "clarify")
@@ -106,6 +173,47 @@ class EngineeringConversationTest(TestCase):
         self.assertIn("conformal Transverse Mercator", self.send("What is Gauss–Krüger?")["message"])
         combined = self.send("计算活动图层的面积，并解释 QGIS $area 和 area($geometry) 的区别？")
         self.assertEqual(combined["action"], "project")
+
+    def test_angular_coordinates_area_question_has_a_bilingual_reference(self):
+        english = self.send("Why can't I calculate square metres directly from EPSG:4326 coordinates?")
+        self.assertEqual(english["state"], "guide")
+        self.assertIn("angular", english["message"])
+        self.assertIn("ellipsoidal", english["message"])
+        chinese = self.send("为什么不能直接用 EPSG:4326 的经纬度计算平方米面积？")
+        self.assertIn("米制投影", chinese["message"])
+
+    def test_project_description_uses_observed_raster_and_vector_metadata(self):
+        session = self.agent.session(self.sid)
+        session.project = self.root / "project.qgz"
+        session.inventory = {
+            "working_crs": "EPSG:32610",
+            "working_crs_metre": True,
+            "layers": [
+                {"label": "parcels", "geometry": "polygon", "crs": "EPSG:32610", "fields": ["PIN"]},
+                {"label": "scene_a", "geometry": "raster", "crs": "EPSG:32610", "band_count": 2,
+                 "pixel_size": [10.0, 10.0], "size": [28, 28], "acquisition_date": "2024-07-13",
+                 "spectral_bands": {"B04": 1, "B08": 2}},
+            ],
+        }
+        session.proposal = {"id": "pending"}
+        for prompt in ("请描述一下这个数据的特征。", "解释一下这个工程里的图层。", "Describe the project layers."):
+            with self.subTest(prompt=prompt):
+                reply = self.send(prompt)
+                self.assertEqual(reply.get("action"), "layers", reply)
+                self.assertEqual(reply.get("pending_proposal_id"), "pending")
+                for fact in ("EPSG:32610", "parcels", "PIN", "scene_a", "2024-07-13", "B04", "B08", "10"):
+                    self.assertIn(fact, reply["message"])
+
+    def test_interpretation_of_absent_result_preserves_the_pending_plan(self):
+        session = self.agent.session(self.sid)
+        session.proposal = {"id": "pending"}
+        for prompt in ("Please interpret the NDVI result from this project.", "解释刚才的 NDVI 结果。"):
+            with self.subTest(prompt=prompt):
+                reply = self.send(prompt)
+                self.assertEqual(reply["state"], "guide")
+                self.assertTrue("no completed result" in reply["message"] or "还没有已完成的成果" in reply["message"])
+                self.assertEqual(reply.get("pending_proposal_id"), "pending")
+                self.assertEqual(session.proposal["id"], "pending")
 
     def test_last_result_survives_provider_failure_and_can_be_explained_again(self):
         from geopilot.agent.providers import ModelPlanner, OpenAIModelBackend, configure_api_model
@@ -195,6 +303,7 @@ class EngineeringConversationTest(TestCase):
         requests = []
 
         def model(messages):
+            self.assertIn("Output JSON.", messages[0]["content"])
             request = json.loads(messages[1]["content"])
             requests.append(request)
             return json.dumps({"answer": "这是根据当前状态给出的说明。"})

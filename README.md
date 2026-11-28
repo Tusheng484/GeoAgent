@@ -1,4 +1,4 @@
-# GeoPilot 1.5
+# GeoPilot 2.0
 
 解压 Windows 便携包后运行 `launch_agent.cmd`。首页可连接本机 QGIS 并配置分析模型。参阅 [快速开始](START_HERE.md)。
 
@@ -13,6 +13,14 @@ GeoPilot 是 GIS 分析助手。它能解释当前工程的图层、分析方法
 | Sentinel-2 地块分析 | 加载工程并选择分析模型 | SCL 掩膜后的双期 NDVI 差值、地块覆盖与均值、确认记录 |
 | 公开影像与地点变化 | 对话描述地点与年份，或使用 `imagery` CLI | STAC 候选、研究区 COG 子集、SCL 掩膜、真／假彩色、四种指数、双期差值和 QGIS 工程 |
 
+## 2.0.0 更新
+
+- 公开影像保留明确指定的 WGS84 矩形、完整日期或年月、云量上限和 10 米或 20 米网格。修改单项检索条件时沿用已明确的其他条件。
+- 查询工程特征可直接读取本地图层清单、CRS、字段、采集日期、波段及像元尺寸。中英文可查询面积度量及最近成果。
+- 对话输入区可查看工程概览、解释最近成果、返回待确认方案或取消方案。工程图层可追加到草稿中引用。
+- Sentinel-2 地块方案对明确要求的早期减晚期和跨期 SCL 错配给出澄清。支持更多只修改阈值的说法，按需复用已验算的差值栅格。
+- 三名测试子智能体模拟 GIS 初学者、矢量分析和遥感用户，以真实模型 API、公开数据和本机 QGIS 验证工作流。详细用例与复算见 [2.0.0 真实场景验收](docs/v2-release-validation.md)。
+
 ## 1.5.0 更新
 
 - Sentinel 地块阈值修订支持「其他条件保持不变」等同义表述，继承已校验方案。
@@ -26,11 +34,9 @@ GeoPilot 是 GIS 分析助手。它能解释当前工程的图层、分析方法
 - 结果解读保留模型选择与本机数值校验。真实 API 对照确认，增加明确的 JSON 输出提示后，矢量和遥感合成解读不再返回 HTTP 400。
 - 40 项模型与表单独立盲测已准备，尚未产生实测通过率。见 [评审整改与回归](docs/agent-review-remediation.md) 和 [第二阶段操作与验收](docs/agent-review-stage2.md)。
 
-本节更新适用于检出的源码；旧便携包不自动获得这些修改。本次保留 1.5.0 版本号，不重新发包。
-
 ## 安装与体验
 
-- 1.5.0 提供浏览器便携 ZIP、Python wheel、QGIS 插件 ZIP 和 SHA-256 清单。从源码按下方命令生成到 `dist/1.5.0/`。
+- 2.0.0 提供浏览器便携 ZIP、Python wheel、QGIS 插件 ZIP 和 SHA-256 清单。从源码按下方命令生成到 `dist/2.0.0/`。
 - [浏览器验收清单](docs/browser-agent-acceptance.md)
 - [真实数据与真实 API 测试指南](docs/real-data-api-testing.md)
 - [浏览器模型与 QGIS 工具架构](docs/model-tool-composition.md)
@@ -53,7 +59,7 @@ python -B -m unittest discover -s tests -v
 
 ```powershell
 New-Item -ItemType Directory -Force .\dist | Out-Null
-python -B scripts/build_release.py --output .\dist\1.5.0
+python -B scripts/build_release.py --output .\dist\2.0.0
 ```
 
 ## 工程结构

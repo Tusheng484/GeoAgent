@@ -268,7 +268,7 @@ class VectorModelTests(TestCase):
                                          "dem_problem": "Not a DEM"})
         self.start()
         self.response = {"answer": "工程含线、面和双波段影像，可以分析道路覆盖和植被指数。"}
-        first = self.message("描述一下这个数据的特征")
+        first = self.message("解释这些道路和影像可以支持哪些分析")
         self.assertEqual((first["state"], first["message"]), ("guide", self.response["answer"]))
         reply = self.message("这两种波段有什么用？")
         self.assertEqual(reply["state"], "guide")
@@ -287,6 +287,17 @@ class VectorModelTests(TestCase):
         preview = self.message("仅保留研究区内的道路")
         self.assertEqual(preview["state"], "preview", preview)
         self.assertEqual(preview["plan"]["outputs"][0]["kind"], "line")
+
+    def test_compound_workflow_clarifies_an_explicit_non_project_target_crs(self):
+        self.start()
+        self.response = {"steps": [step("inside", "clip", input="src_001", overlay="src_002")],
+                         "outputs": ["inside"]}
+        reply = self.message("用研究区裁剪道路，再将结果重投影为 EPSG:4326。")
+        self.assertEqual(reply["state"], "clarify", reply)
+        self.assertIn("EPSG:4326", reply["message"])
+        self.assertIn("EPSG:32650", reply["message"])
+        self.assertNotIn("proposal_id", reply)
+        self.assertEqual(self.model_requests, [])
 
     def test_explicit_polygon_as_road_is_reviewed_by_the_model(self):
         self.start()
@@ -345,8 +356,8 @@ class VectorModelTests(TestCase):
 
     def test_saved_or_startup_model_can_answer_before_project_is_loaded(self):
         self.sid = self.service.create({"standalone": True, "model": "startup"})["session_id"]
-        self.response = {"answer": "经纬度是角度。可选用适合研究区域的等面积投影。"}
-        result = self.message("为什么不能在 EPSG:4326 直接计算平方米？")
+        self.response = {"answer": "空间索引按空间范围组织要素，加速空间查询。"}
+        result = self.message("什么是空间索引？")
         self.assertEqual(result["message"], self.response["answer"])
         self.response = {"task": "project"}
         self.assertEqual(self.message("保留边界内的道路")["action"], "project")
